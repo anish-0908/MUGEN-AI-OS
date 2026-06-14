@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+MUGEN-AI-OS-main/data/
+MUGEN-AI-OS-main/workspace/
+Mugen Cover App/mugen_execution.log
+Mugen Cover App/mugen_settings.json
+Mugen Cover App/spidey_settings.json
+Mugen Cover App/mugen_agent_state.json
+*.db
+*.log

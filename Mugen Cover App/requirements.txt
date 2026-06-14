@@ -1,0 +1,5 @@
+PyQt5==5.15.10
+PyQtWebEngine==5.15.7
+pywin32>=306
+requests==2.32.3
+python-socketio==5.11.2
