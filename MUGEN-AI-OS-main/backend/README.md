@@ -1,119 +1,105 @@
-# JARVIS Backend
+# MUGEN AI - Backend Foundation
 
-FastAPI + Socket.IO backend server for the JARVIS Personal AI OS.
+FastAPI + Socket.IO restructured backend server for the MUGEN AI Personal OS.
 
-## Features
+## Re-Architected Features
 
-- 🤖 Multi-agent orchestration using LangGraph
-- 🔌 Real-time communication via Socket.IO
-- 🧠 Memory and task history with SQLite
-- 🎤 Voice input via Whisper
-- 🖥️ PC automation and control
-- 🌐 Web research and browsing
-- 📝 File operations and code generation
+- 📁 **Modular Clean Architecture**: Organized codebase under `app/` split into `core`, `api`, `services`, `schemas`, and `utils`.
+- 🔄 **Circular API Key Rotation**: Concurrency-safe key manager rotating multiple keys automatically on Rate-Limit/Quota transient failures, with invalid key blacklisting.
+- 🐳 **Docker Ready**: Production-friendly Dockerfile and .dockerignore for lightweight containerized deployment.
+- 🛡️ **Centralized Configuration & Security**: Pure-Python environment variables loader parsing `.env` dynamically; strict prevention of logging/exposing sensitive tokens.
+- 🤖 **State-Machine Orchestration**: Robust multi-agent task execution built on LangGraph.
 
-## Prerequisites
+## Project Structure
 
-- Python 3.11 or higher
-- GROQ API key for LLM access
-
-## Installation
-
-1. Install dependencies:
-```bash
-cd backend
-pip install -r requirements.txt
+```text
+backend/
+├── app/
+│   ├── __init__.py
+│   ├── main.py              # Main ASGI/FastAPI/Socket.io setup
+│   │
+│   ├── api/                 # Endpoint Routers & Dependencies
+│   │   ├── __init__.py
+│   │   ├── dependencies.py
+│   │   └── routes/
+│   │       ├── health.py    # Health check GET /health
+│   │       ├── agent.py     # Command POST /command, GET /status, POST /approve, POST /reject
+│   │       ├── history.py   # Task SQLite query GET /history, DELETE /history
+│   │       └── voice.py     # Speech-to-text POST /voice
+│   │
+│   ├── core/                # System Level Logic
+│   │   ├── __init__.py
+│   │   ├── config.py        # Centralized Pydantic-like settings
+│   │   ├── logging.py       # Centralized logger
+│   │   ├── security.py      # Circular API Key Rotation Manager
+│   │   └── socket.py        # Singleton Socket.io Server instance
+│   │
+│   ├── services/            # Core Business Logic / Agents / Services
+│   │   ├── __init__.py
+│   │   ├── agent_service.py # StateGraph compilation and runner
+│   │   ├── llm_service.py   # Key-rotated Groq client completions
+│   │   ├── orchestrator.py  # Orchestrator planning & replanning
+│   │   ├── pc_controller.py # pyautogui computer control actions
+│   │   ├── code_agent.py    # Coding task self-repair loop
+│   │   ├── research_agent.py# Web scraping and report synthesis
+│   │   ├── file_agent.py    # Native system files operations
+│   │   ├── verifier.py      # Result verification
+│   │   ├── approval_service.py
+│   │   ├── memory_service.py# SQLite & ChromaDB logger
+│   │   └── voice_service.py # Speech-to-text audio recording
+│   │
+│   └── utils/               # Native Tool Functions
+│       ├── __init__.py
+│       ├── screen.py        # Screenshots and base64 encoders
+│       ├── shell.py         # Subprocess command executors
+│       ├── browser.py       # Playwright browser automation
+│       └── hotkey.py        # Optional system hotkey triggers
+│
+├── requirements.txt         # Pinned packages
+├── Dockerfile               # Multi-stage production container
+├── .dockerignore
+├── .env.example             # Configuration variables blueprint
+└── README.md                # System documentation
 ```
 
-2. Set up your API key:
-```bash
-# Windows
-set GROQ_API_KEY=your_api_key_here
+## Installation & Setup
 
-# Linux/Mac
-export GROQ_API_KEY=your_api_key_here
-```
+1. **Install Dependencies**:
+   ```bash
+   pip install -r requirements.txt
+   ```
 
-Or edit `config.py` to set it directly.
+2. **Configure Environment Variables**:
+   Create a `.env` file under the `backend/` directory by copying `backend/.env.example`:
+   ```bash
+   cp .env.example .env
+   ```
+   Define your API keys:
+   ```env
+   # Comma-separated list for circular rotation
+   AI_API_KEYS=gsk_key1,gsk_key2,gsk_key3
+   ```
 
 ## Running the Backend
 
-### Development Mode (with auto-reload):
+### Running Locally:
 ```bash
 python -m uvicorn backend.main:socket_app --host 127.0.0.1 --port 8001 --reload
 ```
 
-### Production Mode:
-```bash
-python -m uvicorn backend.main:socket_app --host 0.0.0.0 --port 8001
-```
+### Running with Docker:
+1. **Build the container**:
+   ```bash
+   docker build -t mugen-ai-backend -f backend/Dockerfile backend/
+   ```
+2. **Run the container**:
+   ```bash
+   docker run -d -p 8001:8001 --env-file backend/.env --name mugen-backend mugen-ai-backend
+   ```
 
-### Or use the included script:
-```bash
-python main.py
-```
+## Interactive API Documentation
 
-## API Endpoints
-
-- `POST /command` - Submit a command to JARVIS
-- `GET /status` - Get current task status
-- `POST /approve` - Approve pending action
-- `POST /reject` - Reject pending action
-- `GET /history` - Retrieve task history
-- `DELETE /history` - Clear task history
-- `POST /voice` - Record and transcribe voice input
-- `GET /health` - Health check endpoint
-
-## Socket.IO Events
-
-**Server → Client:**
-- `agent_start` - Agent begins processing
-- `agent_progress` - Agent progress update
-- `agent_complete` - Agent completes task
-- `approval_needed` - Action requires approval
-- `task_complete` - Full task completion
-- `error` - Error occurred
-
-## Configuration
-
-Edit `backend/config.py` to customize:
-- API keys
-- Host and port settings
-- Model selection
-- Tool configurations
-
-## Project Structure
-
-```
-backend/
-├── agents/              # Agent implementations
-│   ├── orchestrator.py  # Main orchestration agent
-│   ├── code_agent.py    # Code generation
-│   ├── file_agent.py    # File operations
-│   ├── pc_controller.py # PC automation
-│   ├── research_agent.py# Web research
-│   └── verifier.py      # Action verification
-├── tools/               # Agent tools
-│   ├── approval.py      # User approval system
-│   ├── browser.py       # Web browsing
-│   ├── hotkey.py        # Keyboard automation
-│   ├── memory.py        # Task history/memory
-│   ├── screen.py        # Screenshot capabilities
-│   ├── shell.py         # Command execution
-│   └── voice.py         # Voice input
-├── config.py            # Configuration
-├── graph.py             # LangGraph setup
-└── main.py              # FastAPI entry point
-```
-
-## Database
-
-Task history is stored in `../data/jarvis.db` (SQLite).
-
-## Development
-
-The backend is designed to work independently. It exposes REST API endpoints and Socket.IO for real-time communication. Any client that can make HTTP requests and connect via Socket.IO can interact with it.
-
-## CORS
-
-CORS is configured to allow all origins in development. For production, update the CORS settings in `main.py`.
+Exposed automatically on boot:
+- Swagger UI: [http://127.0.0.1:8001/docs](http://127.0.0.1:8001/docs)
+- ReDoc UI: [http://127.0.0.1:8001/redoc](http://127.0.0.1:8001/redoc)
+- OpenAPI Specs: `http://127.0.0.1:8001/openapi.json`

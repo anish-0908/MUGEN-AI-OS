@@ -9,3 +9,5 @@ Mugen Cover App/spidey_settings.json
 Mugen Cover App/mugen_agent_state.json
 *.db
 *.log
+.env
+**/.env

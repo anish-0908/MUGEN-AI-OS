@@ -1,0 +1,170 @@
+import json
+import logging
+import subprocess
+import pyautogui
+from typing import Dict, Any
+from backend.app.core.config import settings
+from backend.app.utils.screen import screenshot_to_base64
+from backend.app.services.llm_service import execute_groq_completion
+
+logger = logging.getLogger("jarvis.pc_controller")
+
+# Initialize pyautogui settings
+pyautogui.FAILSAFE = False
+
+def click(x: int, y: int):
+    pyautogui.click(x, y)
+
+def type_text(text: str):
+    pyautogui.typewrite(text, interval=0.05)
+
+def open_app(name: str):
+    subprocess.Popen(name, shell=True)
+
+def hotkey(*keys):
+    pyautogui.hotkey(*keys)
+
+def scroll(x: int, y: int, amount: int):
+    pyautogui.scroll(amount, x=x, y=y)
+
+def _clean_json(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        parts = text.split("```")
+        for part in parts:
+            part_clean = part.strip()
+            lines = part_clean.splitlines()
+            if lines:
+                first_line = lines[0].strip().lower()
+                if first_line in ["python", "py", "json", "js", "javascript", "html", "css", "bash", "sh", "node"]:
+                    part_clean = "\n".join(lines[1:]).strip()
+                elif first_line.startswith("json") or first_line.startswith("python"):
+                    part_clean = "\n".join(lines[1:]).strip()
+            if part_clean:
+                return part_clean
+    return text
+
+async def execute_pc_task(task: str, emit_log) -> Dict[str, Any]:
+    """Execute a PC controller task using screenshot and Groq Vision model feedback via rotated keys."""
+    try:
+        # 1. Take screenshot
+        await emit_log("agent_progress", {"agent": "pc_controller", "message": "Capturing screen to analyze..."})
+        b64_img = screenshot_to_base64()
+        if not b64_img:
+            return {"success": False, "error": "Failed to capture screenshot"}
+
+        # 2. Query Groq Vision for next action
+        prompt = (
+            f"Given this screenshot, to accomplish the task: '{task}', what should I do next?\n"
+            "Respond ONLY with a JSON object containing:\n"
+            "{\n"
+            "  \"action\": \"click|type|open_app|scroll|hotkey\",\n"
+            "  \"target\": \"description of target element\",\n"
+            "  \"value\": \"text to type, app path/name to open, scroll amount, or keys list separated by comma for hotkey\",\n"
+            "  \"coordinates\": { \"x\": integer_x_coordinate, \"y\": integer_y_coordinate }\n"
+            "}"
+        )
+
+        await emit_log("agent_progress", {"agent": "pc_controller", "message": "Analyzing screen structure with vision model..."})
+        
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/png;base64,{b64_img}"
+                        }
+                    }
+                ]
+            }
+        ]
+
+        response_text = await execute_groq_completion(
+            model=settings.VISION_MODEL,
+            messages=messages,
+            temperature=0.2,
+            max_tokens=300
+        )
+
+        logger.info(f"Groq Vision action response: {response_text}")
+        action_data = json.loads(_clean_json(response_text))
+
+        action_type = action_data.get("action")
+        value = action_data.get("value", "")
+        coords = action_data.get("coordinates", {})
+        x = coords.get("x", 0)
+        y = coords.get("y", 0)
+
+        # 3. Execute PyAutoGUI actions
+        msg = f"Executing action: {action_type} on target: {action_data.get('target', 'unknown')}"
+        await emit_log("agent_progress", {"agent": "pc_controller", "message": msg})
+
+        if action_type == "click":
+            click(x, y)
+        elif action_type == "type":
+            type_text(value)
+        elif action_type == "open_app":
+            open_app(value)
+        elif action_type == "scroll":
+            try:
+                amt = int(value)
+            except ValueError:
+                amt = -100
+            scroll(x, y, amt)
+        elif action_type == "hotkey":
+            keys = [k.strip() for k in value.split(",")]
+            hotkey(*keys)
+        else:
+            return {"success": False, "error": f"Unknown action type proposed: {action_type}"}
+
+        # 4. Verify completion
+        await emit_log("agent_progress", {"agent": "pc_controller", "message": "Capturing verification screenshot..."})
+        verify_b64 = screenshot_to_base64()
+
+        verify_prompt = (
+            f"Verify if the last action successfully accomplished or progressed the task: '{task}'.\n"
+            "Respond ONLY with a JSON object in this format:\n"
+            "{\n"
+            "  \"success\": boolean,\n"
+            "  \"reason\": \"explanation of success/failure\"\n"
+            "}"
+        )
+
+        messages_verify = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": verify_prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/png;base64,{verify_b64}"
+                        }
+                    }
+                ]
+            }
+        ]
+
+        verify_text = await execute_groq_completion(
+            model=settings.VISION_MODEL,
+            messages=messages_verify,
+            temperature=0.2,
+            max_tokens=200
+        )
+
+        logger.info(f"Groq Vision verification response: {verify_text}")
+        verify_data = json.loads(_clean_json(verify_text))
+
+        return {
+            "success": verify_data.get("success", False),
+            "reason": verify_data.get("reason", ""),
+            "action_taken": action_type,
+            "target": action_data.get("target")
+        }
+
+    except Exception as e:
+        logger.error(f"execute_pc_task failed: {e}")
+        return {"success": False, "error": str(e)}
