@@ -18,10 +18,10 @@ AI_API_KEYS_RAW    = os.getenv("AI_API_KEYS", os.getenv("GROQ_API_KEY", ""))
 AI_API_KEYS        = [key.strip() for key in AI_API_KEYS_RAW.split(",") if key.strip()]
 GROQ_API_KEY       = AI_API_KEYS[0] if AI_API_KEYS else ""
 
-ORCHESTRATOR_MODEL = os.getenv("ORCHESTRATOR_MODEL", "llama-3.3-70b-versatile")
-CODE_MODEL         = os.getenv("CODE_MODEL", "qwen/qwen-2.5-coder-32b")
-CODE_MODEL_FALLBACK = os.getenv("CODE_MODEL_FALLBACK", "llama-3.3-70b-versatile")
-FAST_MODEL         = os.getenv("FAST_MODEL", "llama-3.1-8b-instant")
+ORCHESTRATOR_MODEL = os.getenv("ORCHESTRATOR_MODEL", "openai/gpt-oss-20b")
+CODE_MODEL         = os.getenv("CODE_MODEL", "openai/gpt-oss-120b")
+CODE_MODEL_FALLBACK = os.getenv("CODE_MODEL_FALLBACK", "openai/gpt-oss-120b")
+FAST_MODEL         = os.getenv("FAST_MODEL", "openai/gpt-oss-20b")
 VISION_MODEL       = os.getenv("VISION_MODEL", "qwen/qwen3.6-27b")
 VISION_MODEL_FALLBACK = os.getenv("VISION_MODEL_FALLBACK", "meta-llama/llama-4-scout-17b-16e-instruct")
 GROQ_CHAT_URL      = "https://api.groq.com/openai/v1/chat/completions"

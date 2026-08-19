@@ -12,21 +12,17 @@ MODEL_ERROR_KEYWORDS = ["model", "not found", "does not exist", "invalid model",
 
 def _fallback_for_model(model: str) -> str:
     fallback_map = {
+        settings.ORCHESTRATOR_MODEL: settings.ORCHESTRATOR_MODEL_FALLBACK,
+        settings.FAST_MODEL: settings.FAST_MODEL_FALLBACK,
         settings.CODE_MODEL: settings.CODE_MODEL_FALLBACK,
         settings.VISION_MODEL: settings.VISION_MODEL_FALLBACK,
     }
     fallback = fallback_map.get(model, "")
     return fallback if fallback and fallback != model else ""
 
-# Initialize singleton rotator
+# Rotator is initialized lazily inside execute_groq_completion
+# to avoid import-order race conditions with settings/.env loading
 rotator = None
-try:
-    if settings.AI_API_KEYS:
-        rotator = APIKeyRotator(settings.AI_API_KEYS)
-    else:
-        logger.warning("No API keys found in Settings. Rotator not initialized.")
-except Exception as e:
-    logger.error(f"Failed to initialize API key rotator: {e}")
 
 async def execute_groq_completion(
     model: str, 
@@ -99,8 +95,9 @@ async def execute_groq_completion(
                     raise e
 
                 is_model_error = "model" in err_msg and any(kw in err_msg for kw in MODEL_ERROR_KEYWORDS)
-                if is_model_error and selected_model != model_candidates[-1]:
-                    logger.warning(f"Model {selected_model} failed; trying fallback model {model_candidates[-1]}.")
+                if is_model_error:
+                    if selected_model != model_candidates[-1]:
+                        logger.warning(f"Model {selected_model} failed; trying fallback model {model_candidates[-1]}.")
                     break
             
     raise Exception(f"All configured API keys failed to complete the request: {last_error}")

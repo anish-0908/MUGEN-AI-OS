@@ -4,6 +4,7 @@ import csv
 import json
 import logging
 import re
+import tempfile
 from typing import Dict, Any, List
 from backend.app.core.config import settings
 
@@ -27,6 +28,23 @@ def read_file(path: str) -> dict:
         logger.error(f"read_file failed: {e}")
         return {"success": False, "error": str(e)}
 
+def path_exists(path: str) -> dict:
+    """Check whether a path exists."""
+    try:
+        resolved = _resolve_path(path)
+        exists = os.path.exists(resolved)
+        return {
+            "success": True,
+            "exists": exists,
+            "path": resolved,
+            "action_taken": "exists",
+            "verified": True,
+            "summary": f"Path exists: {resolved}" if exists else f"Path does not exist: {resolved}",
+        }
+    except Exception as e:
+        logger.error(f"path_exists failed: {e}")
+        return {"success": False, "error": str(e), "action_taken": "exists", "verified": True}
+
 def write_file(path: str, content: str) -> dict:
     """Write content to a file, creating directories if needed."""
     try:
@@ -34,10 +52,48 @@ def write_file(path: str, content: str) -> dict:
         os.makedirs(os.path.dirname(resolved), exist_ok=True)
         with open(resolved, "w", encoding="utf-8") as f:
             f.write(content)
-        return {"success": True, "path": resolved}
+        written = os.path.exists(resolved)
+        return {
+            "success": written,
+            "path": resolved,
+            "bytes": len(content.encode("utf-8")),
+            "action_taken": "write",
+            "verified": True,
+            "summary": f"Wrote file: {resolved}",
+        }
     except Exception as e:
         logger.error(f"write_file failed: {e}")
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": str(e), "action_taken": "write", "verified": True}
+
+def check_write_permission(path: str) -> dict:
+    """Attempt a real temp-file write/delete in the target directory."""
+    resolved = _resolve_path(path)
+    target_dir = resolved if os.path.isdir(resolved) else os.path.dirname(resolved)
+    if not target_dir:
+        target_dir = str(settings.WORKSPACE_DIR)
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(prefix="mugen_write_test_", suffix=".tmp", dir=target_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("permission_check")
+        os.remove(temp_path)
+        return {
+            "success": True,
+            "path": target_dir,
+            "action_taken": "check_write_permission",
+            "verified": True,
+            "summary": f"Write permission verified for: {target_dir}",
+        }
+    except Exception as e:
+        logger.error(f"check_write_permission failed: {e}")
+        return {
+            "success": False,
+            "path": target_dir,
+            "error": str(e),
+            "action_taken": "check_write_permission",
+            "verified": True,
+            "summary": f"Write permission check failed for: {target_dir}",
+        }
 
 def append_file(path: str, content: str) -> dict:
     """Append content to a file."""
@@ -115,10 +171,116 @@ def create_directory(path: str) -> dict:
     try:
         resolved = _resolve_path(path)
         os.makedirs(resolved, exist_ok=True)
-        return {"success": True, "path": resolved}
+        return {
+            "success": True,
+            "path": resolved,
+            "action_taken": "create_dir",
+            "verified": os.path.isdir(resolved),
+            "summary": f"Created directory: {resolved}",
+        }
     except Exception as e:
         logger.error(f"create_directory failed: {e}")
         return {"success": False, "error": str(e)}
+
+def _run_operation(data: Dict[str, Any]) -> dict:
+    op = data.get("operation")
+    if op == "exists":     return path_exists(data["path"])
+    if op == "check_write_permission": return check_write_permission(data["path"])
+    if op == "read":       return read_file(data["path"])
+    if op == "write":      return write_file(data["path"], data["content"])
+    if op == "append":     return append_file(data["path"], data["content"])
+    if op == "move":       return move_file(data["src"], data["dst"])
+    if op == "copy":       return copy_file(data["src"], data["dst"])
+    if op == "delete":     return delete_file(data["path"])
+    if op == "list":       return list_directory(data["path"])
+    if op == "create_dir": return create_directory(data["path"])
+    if op == "search":     return search_content(data["directory"], data["query"])
+    if op == "parse_pdf":  return parse_pdf(data["path"])
+    if op == "parse_csv":  return parse_csv(data["path"])
+    return {"success": False, "error": f"Unsupported file operation: {op}"}
+
+def _parse_local_file_task(task: str) -> Dict[str, Any]:
+    text = task.strip()
+    text = re.sub(r"^(hello|hi|hey)\s*,?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"^(please|can you|could you|would you)\s+", "", text, flags=re.IGNORECASE)
+
+    folder_path = _folder_path_from_text(text)
+    if folder_path:
+        return {"operation": "create_dir", "path": folder_path}
+
+    path = _extract_file_path(text)
+    lower = text.lower()
+    if path and ("exists" in lower or "check if" in lower):
+        return {"operation": "exists", "path": path}
+    if "write permission" in lower or "write permissions" in lower:
+        target = path or ("C:\\" if re.search(r"\bc\s*:\s*drive|\bc\s*drive|\bc:\\", lower) else ".")
+        return {"operation": "check_write_permission", "path": target}
+    if path and re.search(r"\b(create|write|edit|append|save)\b.*(?:\bfile\b|\.(?:txt|py|json|csv|md)\b)", lower):
+        content = ""
+        table_match = re.search(r"numbers?\s+(\d+)\s+to\s+(\d+)", text, flags=re.IGNORECASE)
+        if table_match:
+            start = int(table_match.group(1))
+            end = int(table_match.group(2))
+            step = 1 if start <= end else -1
+            content = "\t".join(str(i) for i in range(start, end + step, step))
+        if not content:
+            content = _extract_write_content(text, path)
+        return {"operation": "write", "path": path, "content": content}
+
+    return {}
+
+def _extract_path(text: str) -> str:
+    quoted_path = re.search(r"[\"']([A-Za-z]:\\[^\"'\n]+)[\"']", text)
+    if quoted_path:
+        return quoted_path.group(1).rstrip(". ")
+    path_match = re.search(r"[A-Za-z]:\\[^\s\"'\n]+", text)
+    return path_match.group(0).rstrip(". ") if path_match else ""
+
+def _extract_file_path(text: str) -> str:
+    absolute_path = _extract_path(text)
+    if absolute_path:
+        return absolute_path
+    quoted_path = re.search(r"[\"']([\w .\\/:-]+\.(?:txt|py|json|csv|md))[\"']", text, flags=re.IGNORECASE)
+    if quoted_path:
+        return quoted_path.group(1).strip().rstrip(". ")
+    path_match = re.search(r"[\w.\\/:-]+\.(?:txt|py|json|csv|md)", text, flags=re.IGNORECASE)
+    return path_match.group(0).strip().rstrip(". ") if path_match else ""
+
+def _extract_write_content(text: str, path: str) -> str:
+    escaped_path = re.escape(path)
+    write_to_match = re.search(rf"\bwrite\s+(.+?)\s+to\s+[\"']?{escaped_path}[\"']?", text, flags=re.IGNORECASE)
+    if write_to_match:
+        return write_to_match.group(1).strip()
+    write_after_path = re.search(rf"[\"']?{escaped_path}[\"']?.*?\bwrite\s+(.+?)(?:\s+into\s+it)?$", text, flags=re.IGNORECASE)
+    if write_after_path:
+        return write_after_path.group(1).strip()
+    content_match = re.search(r"(?:content)\s+(.+)$", text, flags=re.IGNORECASE)
+    return content_match.group(1).strip() if content_match else ""
+
+def _folder_path_from_text(text: str) -> str:
+    if not re.search(r"\b(create|make|mkdir)\b.*\b(folder|directory|dir)\b", text, flags=re.IGNORECASE):
+        return ""
+
+    absolute_path = _extract_path(text)
+    if absolute_path:
+        return absolute_path
+
+    name_match = re.search(
+        r"(?:with\s+name\s+of|named|called|name)\s+[\"']?([^\"']+?)[\"']?$",
+        text,
+        flags=re.IGNORECASE,
+    )
+    name = name_match.group(1).strip().strip(".") if name_match else ""
+    if not name:
+        tail_match = re.search(r"\b(?:folder|directory|dir)\s+[\"']?([^\"']+?)[\"']?$", text, flags=re.IGNORECASE)
+        name = tail_match.group(1).strip().strip(".") if tail_match else ""
+    if not name:
+        return ""
+
+    drive_match = re.search(r"\b(?:in|on)\s+(?:the\s+)?([A-Za-z])\s*(?:drive|:)\b", text, flags=re.IGNORECASE)
+    if drive_match:
+        return f"{drive_match.group(1).upper()}:\\{name}"
+    return name
 
 def search_content(directory: str, query: str) -> dict:
     """Grep-style search for query string within files in directory."""
@@ -178,7 +340,12 @@ async def execute_file_task(task: str, emit_log, state=None) -> dict:
     """Parse task string to determine which operation, execute it, and return result."""
     await emit_log("agent_progress", {"agent": "file_agent", "message": f"Parsing file task: '{task}'"})
 
-    # Try parsing as JSON first
+    local_op = _parse_local_file_task(task)
+    if local_op:
+        await emit_log("agent_progress", {"agent": "file_agent", "message": f"Executing local operation '{local_op['operation']}'"})
+        return _run_operation(local_op)
+
+    # 1. Try parsing as JSON first
     try:
         cleaned_task = task.strip()
         if "{" in cleaned_task and "}" in cleaned_task:
@@ -187,68 +354,62 @@ async def execute_file_task(task: str, emit_log, state=None) -> dict:
         op = data.get("operation")
         if op:
             await emit_log("agent_progress", {"agent": "file_agent", "message": f"Executing operation '{op}'"})
-            if op == "read":
-                return read_file(data["path"])
-            elif op == "write":
-                return write_file(data["path"], data["content"])
-            elif op == "append":
-                return append_file(data["path"], data["content"])
-            elif op == "move":
-                return move_file(data["src"], data["dst"])
-            elif op == "copy":
-                return copy_file(data["src"], data["dst"])
-            elif op == "delete":
-                return delete_file(data["path"])
-            elif op == "list":
-                return list_directory(data["path"])
-            elif op == "create_dir":
-                return create_directory(data["path"])
-            elif op == "search":
-                return search_content(data["directory"], data["query"])
-            elif op == "parse_pdf":
-                return parse_pdf(data["path"])
-            elif op == "parse_csv":
-                return parse_csv(data["path"])
+            return _run_operation(data)
     except Exception:
         pass
 
-    # Fallbacks
-    task_lower = task.lower()
-    if "write" in task_lower or "create file" in task_lower or "save" in task_lower:
-        path = None
-        content = ""
-        path_match = re.search(r"(?:in|to|called|at)\s+['\"]?([a-zA-Z0-9_\-\.\/\\: ]+\.[a-zA-Z0-9]+)['\"]?", task, re.IGNORECASE)
-        if path_match:
-            path = path_match.group(1).strip()
-        if not path:
-            path_match = re.search(r"([a-zA-Z0-9_\-\.\/\\: ]+\.[a-zA-Z0-9]+)", task)
-            if path_match:
-                path = path_match.group(1).strip()
-        if path:
-            content_match = re.search(r"content\s+['\"]?(.*?)['\"]?$", task, re.IGNORECASE)
-            content = content_match.group(1) if content_match else task
-            return write_file(path, content)
+    # 2. Use LLM to parse natural language into a structured operation
+    await emit_log("agent_progress", {"agent": "file_agent", "message": "Using LLM to parse natural language task..."})
+    try:
+        from backend.app.services.llm_service import execute_groq_completion
+        from backend.app.core.config import settings
+        system_prompt = (
+            "You are a file operation parser. Convert the user's natural language file task into a JSON object.\n"
+            "Respond ONLY with a JSON object with an 'operation' field and the required fields for that operation:\n"
+            "- read:       {\"operation\": \"read\", \"path\": \"...\"}\n"
+            "- exists:     {\"operation\": \"exists\", \"path\": \"...\"}\n"
+            "- check_write_permission: {\"operation\": \"check_write_permission\", \"path\": \"...\"}\n"
+            "- write:      {\"operation\": \"write\", \"path\": \"...\", \"content\": \"...\"}\n"
+            "- append:     {\"operation\": \"append\", \"path\": \"...\", \"content\": \"...\"}\n"
+            "- delete:     {\"operation\": \"delete\", \"path\": \"...\"}\n"
+            "- move:       {\"operation\": \"move\", \"src\": \"...\", \"dst\": \"...\"}\n"
+            "- copy:       {\"operation\": \"copy\", \"src\": \"...\", \"dst\": \"...\"}\n"
+            "- list:       {\"operation\": \"list\", \"path\": \"...\"}\n"
+            "- create_dir: {\"operation\": \"create_dir\", \"path\": \"...\"}\n"
+            "- search:     {\"operation\": \"search\", \"directory\": \"...\", \"query\": \"...\"}\n"
+            "Use relative paths unless an absolute path is clearly specified."
+        )
+        raw = await execute_groq_completion(
+            model=settings.FAST_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": task}
+            ],
+            temperature=0.1,
+            max_tokens=300
+        )
+        # Strip markdown if present
+        raw = raw.strip()
+        if "```" in raw:
+            parts = raw.split("```")
+            for part in parts[1::2]:
+                part = part.strip()
+                lines = part.splitlines()
+                if lines and lines[0].strip().lower() in ["json", "python"]:
+                    part = "\n".join(lines[1:]).strip()
+                if part.startswith("{"):
+                    raw = part
+                    break
+        if "{" in raw:
+            raw = raw[raw.index("{"):raw.rindex("}")+1]
+        data = json.loads(raw)
+        op = data.get("operation")
+        if op:
+            await emit_log("agent_progress", {"agent": "file_agent", "message": f"LLM parsed operation: '{op}'"})
+            return _run_operation(data)
+    except Exception as e:
+        logger.warning(f"LLM file task parsing failed: {e}")
 
-    if "read" in task_lower or "view" in task_lower or "cat" in task_lower or "content" in task_lower:
-        path_match = re.search(r"([a-zA-Z0-9_\-\.\/\\: ]+\.[a-zA-Z0-9]+)", task)
-        if path_match:
-            return read_file(path_match.group(1).strip())
-
-    if "create folder" in task_lower or "create directory" in task_lower or "mkdir" in task_lower or "folder called" in task_lower:
-        path_match = re.search(r"(?:folder|directory|called|mkdir)\s+['\"]?([a-zA-Z0-9_\-\.\/\\: ]+)['\"]?", task, re.IGNORECASE)
-        if path_match:
-            return create_directory(path_match.group(1).strip())
-
-    if "delete" in task_lower or "remove" in task_lower or "rm" in task_lower:
-        path_match = re.search(r"([a-zA-Z0-9_\-\.\/\\: ]+\.[a-zA-Z0-9]+)", task)
-        if path_match:
-            return delete_file(path_match.group(1).strip())
-
-    if "list" in task_lower or "dir" in task_lower or "ls" in task_lower:
-        path_match = re.search(r"(?:list|dir|ls)\s+['\"]?([a-zA-Z0-9_\-\.\/\\: ]+)['\"]?", task, re.IGNORECASE)
-        path = path_match.group(1).strip() if path_match else "."
-        return list_directory(path)
-
-    err_msg = f"File agent could not parse task string: '{task}'"
+    err_msg = f"File agent could not parse task: '{task}'"
     logger.error(err_msg)
     return {"success": False, "error": err_msg}

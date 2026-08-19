@@ -47,10 +47,10 @@ async def orchestrate_node(state: JARVISState) -> Dict[str, Any]:
     
     plan = await plan_tasks(cmd)
     if not plan:
-        await emit_progress(state, "Failed to generate plan. Defaulting to single research task.", "orchestrator")
+        await emit_progress(state, "Failed to generate plan. Defaulting to PC controller task.", "orchestrator")
         plan = [{
             "id": 1,
-            "agent": "research_agent",
+            "agent": "pc_controller",
             "task": cmd,
             "depends_on": [],
             "risk": "low"
@@ -162,6 +162,21 @@ async def verify_node(state: JARVISState) -> Dict[str, Any]:
     success = res.get("success", False)
     err = res.get("error", "")
     out = res.get("output", "") or res.get("summary", "")
+
+    if res.get("verified") or (success is True and res.get("action_taken")):
+        log_action(
+            state["task_id"],
+            task["agent"],
+            res.get("action_taken", "execute"),
+            task["task"],
+            res,
+            success
+        )
+        if success:
+            await emit_progress(state, f"Task completed: {res.get('summary', 'local result verified')}", "verifier")
+            return {"completed_tasks": [task], "retry_count": 0}
+        await emit_progress(state, f"Task failed: {err or res.get('reason', 'local action failed')}", "verifier")
+        return {"failed_tasks": [task], "retry_count": 0}
     
     if err == "Rejected by user":
         await emit_progress(state, "Action rejected by user. Marking task as failed.", "system")
@@ -201,6 +216,12 @@ async def verify_node(state: JARVISState) -> Dict[str, Any]:
     else:
         reason = verify_res.get("reason", "Verification failed")
         await emit_progress(state, f"Verification failed: {reason}", "verifier")
+        if not verify_res.get("retry_needed", True):
+            await emit_progress(state, "Verifier marked this failure as non-retriable. Stopping replan loop.", "system")
+            return {
+                "failed_tasks": [task],
+                "retry_count": 0
+            }
         if state["retry_count"] < settings.MAX_RETRIES:
             new_retry = state["retry_count"] + 1
             await emit_progress(state, f"Retrying task (Attempt {new_retry}/{settings.MAX_RETRIES})...", "system")
@@ -338,7 +359,7 @@ async def run_graph(command: str, emit_log) -> dict:
     initial_state = {
         "user_command": command,
         "task_plan": [],
-        "current_task": {},
+        "current_task": None,
         "completed_tasks": [],
         "failed_tasks": [],
         "retry_count": 0,

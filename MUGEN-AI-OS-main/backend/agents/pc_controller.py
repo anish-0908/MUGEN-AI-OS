@@ -44,6 +44,15 @@ def _clean_json(text: str) -> str:
                 return part_clean
     return text
 
+def _parse_json_or_fallback(raw_text: str, fallback: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        cleaned = _clean_json(raw_text or "")
+        if not cleaned.strip():
+            return fallback
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        return fallback
+
 async def execute_pc_task(task: str, emit_log) -> Dict[str, Any]:
     """Execute a PC controller task using screenshot and Groq Vision model feedback."""
     if not GROQ_API_KEY or GROQ_API_KEY == "your_groq_key_here":
@@ -95,7 +104,12 @@ async def execute_pc_task(task: str, emit_log) -> Dict[str, Any]:
 
         response_text = completion.choices[0].message.content
         logger.info(f"Groq Vision action response: {response_text}")
-        action_data = json.loads(_clean_json(response_text))
+        action_data = _parse_json_or_fallback(
+            response_text,
+            {"success": False, "error": "Vision model returned empty or non-JSON action output.", "output": (response_text or "").strip()},
+        )
+        if action_data.get("success") is False and action_data.get("error"):
+            return action_data
 
         action_type = action_data.get("action")
         value = action_data.get("value", "")
@@ -161,7 +175,10 @@ async def execute_pc_task(task: str, emit_log) -> Dict[str, Any]:
 
         verify_text = completion_verify.choices[0].message.content
         logger.info(f"Groq Vision verification response: {verify_text}")
-        verify_data = json.loads(_clean_json(verify_text))
+        verify_data = _parse_json_or_fallback(
+            verify_text,
+            {"success": False, "reason": "Vision model returned empty or non-JSON verification output.", "output": (verify_text or "").strip()},
+        )
 
         return {
             "success": verify_data.get("success", False),

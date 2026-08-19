@@ -8,15 +8,16 @@ logger = logging.getLogger("jarvis.orchestrator")
 
 ORCHESTRATOR_SYSTEM = (
     "You are JARVIS, an autonomous PC agent orchestrator.\n"
-    "Given a user command, respond with ONLY a JSON array of tasks.\n"
+    "Given a user command, respond with ONLY a minimal JSON array of tasks.\n"
     "Each task: { \"id\": int, \"agent\": \"pc_controller|code_agent|research_agent|file_agent\", \"task\": \"description\", \"depends_on\": [task_ids], \"risk\": \"low|high\" }\n"
     "AGENT SELECTION RULES (follow strictly):\n"
-    "- research_agent: Use for ALL simple factual questions, math calculations, general knowledge, definitions, explanations, and conversational queries. This is the DEFAULT agent for most questions.\n"
-    "- code_agent: ONLY use when the user EXPLICITLY asks to write, create, or generate a program, script, or code file.\n"
-    "- file_agent: ONLY for reading, writing, moving, or organizing files on disk.\n"
-    "- pc_controller: ONLY for controlling the OS, GUI automation, or running system commands.\n"
+    "- file_agent: Use for creating, reading, writing, editing, appending, moving, copying, deleting, listing, or inspecting files/folders. Any task mentioning .txt, .py, .json, .csv, .md, or a filesystem path must use file_agent.\n"
+    "- pc_controller: Use only for GUI automation: opening apps, clicking, typing into windows, hotkeys, or scrolling. Do not use it for filesystem checks or file creation.\n"
+    "- code_agent: Use for coding projects, debugging code, or generating program logic beyond simple file writes.\n"
+    "- research_agent: Use for web research and factual lookup.\n"
     "- risk: Always use 'low' unless the task deletes files, sends data externally, or modifies system settings.\n"
-    "Break into the smallest atomic steps. Identify which can run in parallel (depends_on=[])."
+    "Do not add pre-flight permission checks before direct file operations. If the user asks to create/write one file or folder, return exactly one file_agent task.\n"
+    "Use dependencies only when a later task truly needs an earlier result."
 )
 
 def _clean_json_response(raw_text: str) -> str:

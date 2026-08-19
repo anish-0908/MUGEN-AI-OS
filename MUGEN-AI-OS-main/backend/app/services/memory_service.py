@@ -136,8 +136,12 @@ def get_collection():
     if _chroma_collection is None:
         try:
             import chromadb
+            from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
             client = chromadb.PersistentClient(path=settings.CHROMA_PATH)
-            _chroma_collection = client.get_or_create_collection("jarvis_memory")
+            _chroma_collection = client.get_or_create_collection(
+                "jarvis_memory",
+                embedding_function=DefaultEmbeddingFunction()
+            )
         except Exception as e:
             logger.warning(f"ChromaDB initialization failed: {e}")
             _chroma_collection = None

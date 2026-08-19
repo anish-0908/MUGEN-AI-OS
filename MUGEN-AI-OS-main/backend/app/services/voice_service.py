@@ -1,22 +1,29 @@
 import logging
 import sounddevice as sd
 import numpy as np
-import whisper
 from backend.app.core.config import settings
 
 logger = logging.getLogger("jarvis.voice")
 
-# Load model once at module import
-logger.info(f"Loading Whisper model '{settings.WHISPER_MODEL_SIZE}'...")
-try:
-    model = whisper.load_model(settings.WHISPER_MODEL_SIZE)
-    logger.info("Whisper model loaded successfully.")
-except Exception as e:
-    logger.error(f"Failed to load Whisper model: {e}")
-    model = None
+# Lazy-loaded — avoids crashing the server on import if whisper/ffmpeg is missing
+_model = None
+
+def _get_model():
+    global _model
+    if _model is None:
+        try:
+            import whisper
+            logger.info(f"Loading Whisper model '{settings.WHISPER_MODEL_SIZE}'...")
+            _model = whisper.load_model(settings.WHISPER_MODEL_SIZE)
+            logger.info("Whisper model loaded successfully.")
+        except Exception as e:
+            logger.error(f"Failed to load Whisper model: {e}")
+            _model = None
+    return _model
 
 def record_and_transcribe(duration: float = 5, sample_rate: int = 16000) -> str:
     """Record audio and transcribe it offline using Whisper."""
+    model = _get_model()
     if model is None:
         logger.error("Whisper model not loaded, cannot transcribe.")
         return "Error: Whisper model not loaded"
@@ -30,7 +37,6 @@ def record_and_transcribe(duration: float = 5, sample_rate: int = 16000) -> str:
         )
         sd.wait()
         logger.info("Recording finished. Transcribing...")
-        # Transcribe expects a flattened float32 numpy array
         result = model.transcribe(audio.flatten(), fp16=False)
         text = result.get("text", "").strip()
         logger.info(f"Transcription result: {text}")

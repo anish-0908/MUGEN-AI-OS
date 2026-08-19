@@ -29,6 +29,22 @@ def _clean_json(raw_text: str) -> str:
 
 async def verify_action(action_description: str, stdout: str = "", stderr: str = "", screenshot_b64: str = "") -> Dict[str, Any]:
     """Verify if a generic agent action succeeded using the local fast verification model."""
+    non_retryable_markers = [
+        "expecting value: line 1 column 1",
+        "jsondecodeerror",
+        "empty action response",
+        "empty verification response",
+        "vision model returned an empty",
+    ]
+    combined_output = f"{stdout}\n{stderr}".lower()
+    if any(marker in combined_output for marker in non_retryable_markers):
+        return {
+            "success": False,
+            "confidence": 0.95,
+            "reason": "The agent returned empty or non-JSON output where structured data was expected. Retrying the same route is unlikely to fix the routing/parsing issue.",
+            "retry_needed": False,
+        }
+
     system_prompt = (
         "You are JARVIS's verification agent. Your job is to determine if an action succeeded.\n"
         "Respond ONLY with a JSON object in this format:\n"
@@ -70,7 +86,7 @@ async def verify_action(action_description: str, stdout: str = "", stderr: str =
             "success": success,
             "confidence": 0.5,
             "reason": f"Fallback verification due to error: {e}",
-            "retry_needed": not success
+            "retry_needed": not success and not any(marker in combined_output for marker in non_retryable_markers)
         }
 
 async def verify_file_exists(path: str) -> Dict[str, Any]:

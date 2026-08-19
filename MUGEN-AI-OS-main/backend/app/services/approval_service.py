@@ -46,7 +46,7 @@ async def request_approval(action: str, context: Any = None) -> bool:
 
     # Call the callback (which usually emits to Socket.io)
     try:
-        _approval_callback(action, risk, context)
+        await _approval_callback(action, risk, context)
     except Exception as e:
         logger.error(f"Failed to trigger approval callback: {e}")
         return False

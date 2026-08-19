@@ -23,6 +23,17 @@ if env_path.exists():
             except Exception:
                 pass
 
+MODEL_REPLACEMENTS: Dict[str, str] = {
+    "llama-3.3-70b-versatile": "openai/gpt-oss-120b",
+    "llama-3.1-8b-instant": "openai/gpt-oss-20b",
+    "qwen/qwen3-32b": "openai/gpt-oss-120b",
+    "meta-llama/llama-4-scout-17b-16e-instruct": "qwen/qwen3.6-27b",
+}
+
+def _model_env(name: str, default: str) -> str:
+    configured = os.getenv(name, default)
+    return MODEL_REPLACEMENTS.get(configured, configured)
+
 class Settings:
     # API Keys Configuration
     # We read AI_API_KEYS first, falling back to GROQ_API_KEY
@@ -34,12 +45,14 @@ class Settings:
             return []
         return [k.strip() for k in self.AI_API_KEYS_RAW.split(",") if k.strip()]
 
-    ORCHESTRATOR_MODEL: str = os.getenv("ORCHESTRATOR_MODEL", "llama-3.3-70b-versatile")
-    CODE_MODEL: str = os.getenv("CODE_MODEL", "qwen/qwen-2.5-coder-32b")
-    CODE_MODEL_FALLBACK: str = os.getenv("CODE_MODEL_FALLBACK", "llama-3.3-70b-versatile")
-    FAST_MODEL: str = os.getenv("FAST_MODEL", "llama-3.1-8b-instant")
-    VISION_MODEL: str = os.getenv("VISION_MODEL", "qwen/qwen3.6-27b")
-    VISION_MODEL_FALLBACK: str = os.getenv("VISION_MODEL_FALLBACK", "meta-llama/llama-4-scout-17b-16e-instruct")
+    ORCHESTRATOR_MODEL: str = _model_env("ORCHESTRATOR_MODEL", "openai/gpt-oss-120b")
+    ORCHESTRATOR_MODEL_FALLBACK: str = _model_env("ORCHESTRATOR_MODEL_FALLBACK", "openai/gpt-oss-120b")
+    CODE_MODEL: str = _model_env("CODE_MODEL", "qwen/qwen-2.5-coder-32b")
+    CODE_MODEL_FALLBACK: str = _model_env("CODE_MODEL_FALLBACK", "openai/gpt-oss-120b")
+    FAST_MODEL: str = _model_env("FAST_MODEL", "openai/gpt-oss-20b")
+    FAST_MODEL_FALLBACK: str = _model_env("FAST_MODEL_FALLBACK", "openai/gpt-oss-20b")
+    VISION_MODEL: str = _model_env("VISION_MODEL", "qwen/qwen3.6-27b")
+    VISION_MODEL_FALLBACK: str = _model_env("VISION_MODEL_FALLBACK", "qwen/qwen3.6-27b")
     OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 
     MAX_RETRIES: int = int(os.getenv("MAX_RETRIES", "3"))
