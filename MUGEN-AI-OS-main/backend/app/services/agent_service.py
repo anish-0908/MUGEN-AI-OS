@@ -131,28 +131,59 @@ async def approval_node(state: JARVISState) -> Dict[str, Any]:
             "current_task": task_with_rejection
         }
 
+def task_with_dependency_context(state: JARVISState, task: Dict[str, Any]) -> str:
+    deps = task.get("depends_on", [])
+    if not deps:
+        return task["task"]
+
+    completed_by_id = {item.get("id"): item for item in state.get("completed_tasks", [])}
+    context_blocks = []
+    for dep_id in deps:
+        dep = completed_by_id.get(dep_id)
+        if not dep:
+            continue
+        result = dep.get("result", {})
+        summary = result.get("summary") or result.get("output") or result.get("reason") or ""
+        sources = result.get("sources") or []
+        source_text = f"\nSources: {', '.join(sources)}" if sources else ""
+        if summary or source_text:
+            context_blocks.append(f"Task {dep_id} result ({dep.get('agent')}):\n{summary}{source_text}")
+
+    if not context_blocks:
+        return task["task"]
+
+    return (
+        f"{task['task']}\n\n"
+        "Use this completed dependency context when needed:\n"
+        + "\n\n".join(context_blocks)
+    )
+
 async def execute_pc_node(state: JARVISState) -> Dict[str, Any]:
     task = state["current_task"]
+    task_text = task_with_dependency_context(state, task)
     await emit_progress(state, f"Executing PC control task: {task['task']}", "pc_controller")
-    res = await execute_pc_task(task["task"], state["emit_log"])
+    res = await execute_pc_task(task_text, state["emit_log"])
     return {"current_task": {**task, "result": res}}
 
 async def execute_code_node(state: JARVISState) -> Dict[str, Any]:
     task = state["current_task"]
+    task_text = task_with_dependency_context(state, task)
     await emit_progress(state, f"Executing coding task: {task['task']}", "code_agent")
-    res = await execute_code_task(task["task"], str(settings.WORKSPACE_DIR), state["emit_log"], state=state)
+    res = await execute_code_task(task_text, str(settings.WORKSPACE_DIR), state["emit_log"], state=state)
     return {"current_task": {**task, "result": res}}
 
 async def execute_research_node(state: JARVISState) -> Dict[str, Any]:
     task = state["current_task"]
+    task_text = task_with_dependency_context(state, task)
     await emit_progress(state, f"Executing research task: {task['task']}", "research_agent")
-    res = await execute_research_task(task["task"], state["emit_log"], state=state)
+    res = await execute_research_task(task_text, state["emit_log"], state=state)
     return {"current_task": {**task, "result": res}}
 
 async def execute_file_node(state: JARVISState) -> Dict[str, Any]:
     task = state["current_task"]
+    task_text = task_with_dependency_context(state, task)
     await emit_progress(state, f"Executing file operation: {task['task']}", "file_agent")
-    res = await execute_file_task(task["task"], state["emit_log"], state=state)
+    res = await execute_file_task(task_text, state["emit_log"], state=state)
     return {"current_task": {**task, "result": res}}
 
 async def verify_node(state: JARVISState) -> Dict[str, Any]:
@@ -228,7 +259,8 @@ async def verify_node(state: JARVISState) -> Dict[str, Any]:
             replan = await replan_after_failure(state["task_plan"], task, reason)
             return {
                 "retry_count": new_retry,
-                "task_plan": replan
+                "task_plan": replan,
+                "current_task": None
             }
         else:
             await emit_progress(state, f"Max retries reached. Task failed.", "system")
@@ -282,8 +314,6 @@ def decider_after_approval(state: JARVISState) -> str:
     return curr["agent"]
 
 def decider_after_verify(state: JARVISState) -> str:
-    if state["retry_count"] > 0:
-        return state["current_task"]["agent"]
     return "route"
 
 # ─────────────────────────────────────────────

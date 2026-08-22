@@ -283,7 +283,8 @@ function refreshLogs() {
   if (typeof pybridge !== 'undefined') {
     pybridge.getLogs(function (res) {
       try {
-        const fresh = JSON.parse(res);
+        const fresh = JSON.parse((res || "[]").trim() || "[]");
+        if (!Array.isArray(fresh)) return;
         // Only re-render if data actually changed
         if (JSON.stringify(fresh) !== JSON.stringify(state.logs)) {
           state.logs = fresh;

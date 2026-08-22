@@ -3,10 +3,63 @@ import requests
 from bs4 import BeautifulSoup
 from duckduckgo_search import DDGS
 from typing import List, Dict, Any
+from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
 from backend.app.core.config import settings
 from backend.app.services.llm_service import execute_groq_completion
 
 logger = logging.getLogger("jarvis.research_agent")
+
+def _normalize_url(url: str) -> str:
+    if not url:
+        return ""
+    cleaned = url.strip().replace("\\", "")
+    if cleaned.startswith("//"):
+        cleaned = f"https:{cleaned}"
+    elif cleaned.startswith("/"):
+        cleaned = urljoin("https://duckduckgo.com", cleaned)
+
+    parsed = urlparse(cleaned)
+    if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
+        target = parse_qs(parsed.query).get("uddg", [""])[0]
+        if target:
+            return unquote(target)
+    return cleaned
+
+def _known_official_download(task: str) -> Dict[str, Any]:
+    text = task.lower()
+    if "official" not in text or "download" not in text:
+        return {}
+
+    if any(term in text for term in ["visual studio code", "vs code", "vscode"]):
+        direct_url = "https://code.visualstudio.com/sha/download?build=stable&os=win32-x64-user"
+        page_url = "https://code.visualstudio.com/download"
+        return {
+            "success": True,
+            "summary": (
+                "Official Visual Studio Code download source:\n"
+                f"- Download page: {page_url}\n"
+                f"- Windows x64 user installer direct URL: {direct_url}"
+            ),
+            "sources": [page_url, direct_url],
+            "verified": True,
+            "action_taken": "known_official_download_lookup",
+        }
+
+    if "python" in text:
+        page_url = "https://www.python.org/downloads/windows/"
+        return {
+            "success": True,
+            "summary": (
+                "Official Python for Windows download source:\n"
+                f"- Download page: {page_url}\n"
+                "Use the latest stable Windows installer shown on the official Python downloads page."
+            ),
+            "sources": [page_url],
+            "verified": True,
+            "action_taken": "known_official_download_lookup",
+        }
+
+    return {}
 
 def search_web(query: str, max_results: int = 5) -> List[Dict[str, str]]:
     """Search the web using DuckDuckGo search with a robust HTML search fallback."""
@@ -17,7 +70,7 @@ def search_web(query: str, max_results: int = 5) -> List[Dict[str, str]]:
             for r in res_list:
                 results.append({
                     "title": r.get("title", ""),
-                    "url": r.get("href", ""),
+                    "url": _normalize_url(r.get("href", "")),
                     "snippet": r.get("body", "")
                 })
     except Exception as e:
@@ -26,7 +79,7 @@ def search_web(query: str, max_results: int = 5) -> List[Dict[str, str]]:
     # Fallback to direct HTML search if API fails or gets rate-limited
     if not results:
         try:
-            url = f"https://html.duckduckgo.com/html/?q={query}"
+            url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
             headers = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             }
@@ -39,7 +92,7 @@ def search_web(query: str, max_results: int = 5) -> List[Dict[str, str]]:
                     if title_elem:
                         results.append({
                             "title": title_elem.get_text(strip=True),
-                            "url": title_elem.get("href", ""),
+                            "url": _normalize_url(title_elem.get("href", "")),
                             "snippet": snippet_elem.get_text(strip=True) if snippet_elem else ""
                         })
                 logger.info(f"HTML fallback search returned {len(results)} results.")
@@ -51,6 +104,10 @@ def search_web(query: str, max_results: int = 5) -> List[Dict[str, str]]:
 def fetch_page(url: str, max_chars: int = 2000) -> str:
     """Fetch text content from a web page and strip HTML tags."""
     try:
+        url = _normalize_url(url)
+        if not urlparse(url).scheme:
+            logger.error(f"Failed to fetch page {url}: missing URL scheme")
+            return ""
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
@@ -71,6 +128,11 @@ def fetch_page(url: str, max_chars: int = 2000) -> str:
 async def execute_research_task(task: str, emit_log, state=None) -> Dict[str, Any]:
     """Search the web, fetch pages, and synthesize results into a markdown report."""
     try:
+        known_download = _known_official_download(task)
+        if known_download:
+            await emit_log("agent_progress", {"agent": "research_agent", "message": "Using known official download source."})
+            return known_download
+
         await emit_log("agent_progress", {"agent": "research_agent", "message": f"Searching the web for: {task}..."})
         search_results = search_web(task, max_results=5)
         

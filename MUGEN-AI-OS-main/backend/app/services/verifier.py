@@ -34,7 +34,12 @@ async def verify_action(action_description: str, stdout: str = "", stderr: str =
         "jsondecodeerror",
         "empty action response",
         "empty verification response",
+        "non-json action response",
+        "non-json verification response",
+        "non-json action output",
+        "non-json verification output",
         "vision model returned an empty",
+        "vision model returned non-json",
     ]
     combined_output = f"{stdout}\n{stderr}".lower()
     if any(marker in combined_output for marker in non_retryable_markers):

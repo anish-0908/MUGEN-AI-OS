@@ -8,15 +8,18 @@ from backend.app.services.llm_service import execute_groq_completion
 logger = logging.getLogger("jarvis.orchestrator")
 
 ORCHESTRATOR_SYSTEM = (
-    "You are JARVIS, an autonomous PC agent orchestrator.\n"
-    "Given a user command, respond with ONLY a minimal JSON array of tasks.\n"
+    "You are JARVIS, the orchestrator for MUGEN-AI-OS: a general-purpose autonomous OS agent platform.\n"
+    "Given a user command, respond with ONLY a minimal dependency-aware JSON array of tasks.\n"
     "Each task: { \"id\": int, \"agent\": \"pc_controller|code_agent|research_agent|file_agent\", \"task\": \"description\", \"depends_on\": [task_ids], \"risk\": \"low|high\" }\n"
+    "Planning goal: decompose complex OS workflows into safe atomic tasks while keeping simple direct commands as one task.\n"
+    "Independent tasks must have empty depends_on arrays so a scheduler can run them in parallel. Tasks that require prior state must depend on the producing task ids.\n"
     "Agent routing rules:\n"
     "- file_agent: create, read, write, edit, append, move, copy, delete, list, or inspect files/folders on disk. Any task mentioning .txt, .py, .json, .csv, .md, or a filesystem path must use file_agent.\n"
-    "- pc_controller: GUI actions only, such as opening apps, clicking, typing into windows, hotkeys, or scrolling. Do not use it for filesystem checks or file creation.\n"
-    "- code_agent: coding projects, debugging code, or generating program logic beyond simple file writes.\n"
-    "- research_agent: web research and factual lookup.\n"
+    "- pc_controller: GUI/browser/installer actions only, such as opening apps, clicking, typing into windows, hotkeys, scrolling, website interactions, downloads, installers, and loading files in apps. Do not use it for filesystem checks or file creation.\n"
+    "- code_agent: coding projects, debugging code, or generating program logic beyond simple file writes. Use it for apps/scripts such as a Python Tkinter calculator.\n"
+    "- research_agent: web research, factual lookup, official download/source discovery, and summarization tasks.\n"
     "Do not add pre-flight permission checks before direct file operations. If the user asks to create/write one file or folder, return exactly one file_agent task.\n"
+    "Downloads and installers are high risk when they execute software or modify system state. Prefer official sources.\n"
     "Use dependencies only when a later task truly needs an earlier result."
 )
 
@@ -25,6 +28,15 @@ WINDOWS_PATH_RE = r"[A-Za-z]:\\[^\s\"'\n]+"
 FILE_EXTENSIONS = ("txt", "py", "json", "csv", "md")
 FILE_EXT_RE = r"(?:txt|py|json|csv|md)"
 RELATIVE_FILE_RE = rf"[\w.\\/:-]+\.{FILE_EXT_RE}"
+COMPOUND_ACTION_RE = re.compile(
+    r"\b(and|then|after|download|install|navigate|go to|open website|search for|from that|login|sign in)\b",
+    flags=re.IGNORECASE,
+)
+HIGH_RISK_ACTION_RE = re.compile(
+    r"\b(download|install|run installer|execute installer|setup\.exe|\.msi|modify system|system settings)\b",
+    flags=re.IGNORECASE,
+)
+SIMPLE_APP_RE = re.compile(r"^[\w .+-]+(?:\.exe)?$", flags=re.IGNORECASE)
 
 def _task(task_id: int, agent: str, task: str, risk: str = "low", depends_on: List[int] = None) -> Dict[str, Any]:
     return {
@@ -41,6 +53,12 @@ def _strip_polite_prefix(command: str) -> str:
     text = re.sub(r"^(please|can you|could you|would you)\s+", "", text, flags=re.IGNORECASE)
     return text.strip()
 
+def _is_simple_app_name(text: str) -> bool:
+    candidate = text.strip().strip("\"'")
+    if not candidate or COMPOUND_ACTION_RE.search(candidate):
+        return False
+    return bool(SIMPLE_APP_RE.fullmatch(candidate))
+
 def _plan_with_rules(command: str) -> List[Dict[str, Any]]:
     """Deterministic plans for common local operations that should not need an LLM."""
     text = _strip_polite_prefix(command)
@@ -48,7 +66,6 @@ def _plan_with_rules(command: str) -> List[Dict[str, Any]]:
     folder_path = _folder_path_from_text(text)
     if folder_path:
         return [_task(1, "file_agent", json.dumps({"operation": "create_dir", "path": folder_path}))]
-        return [_task(1, "file_agent", json.dumps({"operation": "create_dir", "path": path}))]
 
     write_file_plan = _structured_file_task(text)
     if write_file_plan:
@@ -66,7 +83,9 @@ def _plan_with_rules(command: str) -> List[Dict[str, Any]]:
 
     app_match = re.fullmatch(r"(?:open|launch|start)\s+(.+)", text, flags=re.IGNORECASE)
     if app_match:
-        return [_task(1, "pc_controller", f"open app {app_match.group(1).strip()}")]
+        app_name = app_match.group(1).strip()
+        if _is_simple_app_name(app_name):
+            return [_task(1, "pc_controller", f"open app {app_name}")]
 
     if re.search(r"\b(search|research|look up|find information|google)\b", text, flags=re.IGNORECASE):
         return [_task(1, "research_agent", text)]
@@ -241,7 +260,8 @@ async def plan_tasks(command: str, context: List[Any] = []) -> List[Dict[str, An
         return _validate_tasks(json.loads(content_clean))
     except Exception as e:
         logger.error(f"plan_tasks failed: {e}")
-        return [_task(1, "pc_controller", _strip_polite_prefix(command))]
+        fallback_task = _strip_polite_prefix(command)
+        return [_task(1, "pc_controller", fallback_task, "high" if HIGH_RISK_ACTION_RE.search(fallback_task) else "low")]
 
 async def generate_summary(completed_tasks: list, failed_tasks: list) -> str:
     """Generate a friendly plain text summary of the execution results."""

@@ -33,6 +33,7 @@ class MugenBridge(QObject):
         self.socket_client = None
         self.socket_thread = None
         self.socket_connected = False
+        self.log_lock = threading.RLock()
         
         # Paths for persistent application state
         self.logs_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "mugen_execution.log"))
@@ -44,9 +45,60 @@ class MugenBridge(QObject):
 
         self.start_socket_listener()
 
+    def _coerce_log_text(self, value):
+        if isinstance(value, str):
+            return value
+        try:
+            return json.dumps(value, ensure_ascii=False)
+        except Exception:
+            return str(value)
+
+    def _read_logs_unlocked(self):
+        if not os.path.exists(self.logs_path) or os.path.getsize(self.logs_path) == 0:
+            return []
+
+        with open(self.logs_path, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+
+        if not raw:
+            return []
+
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            decoder = json.JSONDecoder()
+            idx = 0
+            recovered = []
+            while idx < len(raw):
+                while idx < len(raw) and raw[idx].isspace():
+                    idx += 1
+                if idx >= len(raw):
+                    break
+                try:
+                    value, end = decoder.raw_decode(raw, idx)
+                except json.JSONDecodeError:
+                    break
+                if isinstance(value, list):
+                    recovered.extend(item for item in value if isinstance(item, dict))
+                elif isinstance(value, dict):
+                    recovered.append(value)
+                idx = end
+            return recovered[:100]
+
+    def _write_logs_unlocked(self, logs):
+        tmp_path = f"{self.logs_path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(logs, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, self.logs_path)
+
     @pyqtSlot(str, str, str, str)
     def write_log(self, module, type_, text, status="success"):
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        module = self._coerce_log_text(module)
+        type_ = self._coerce_log_text(type_)
+        text = self._coerce_log_text(text)
+        status = self._coerce_log_text(status)
         log_entry = {
             "timestamp": timestamp,
             "module": module,
@@ -58,17 +110,10 @@ class MugenBridge(QObject):
         
         # Append to log list and persist
         try:
-            logs = []
-            if os.path.exists(self.logs_path) and os.path.getsize(self.logs_path) > 0:
-                with open(self.logs_path, "r") as f:
-                    logs = json.load(f)
-            
-            # Insert at the beginning of the list
-            logs.insert(0, log_entry)
-            logs = logs[:100] # Limit cache to 100 items
-            
-            with open(self.logs_path, "w") as f:
-                json.dump(logs, f, indent=2)
+            with self.log_lock:
+                logs = self._read_logs_unlocked()
+                logs.insert(0, log_entry)
+                self._write_logs_unlocked(logs[:100])
         except Exception as e:
             print(f"[Bridge Error] Failed to write log: {e}")
             
@@ -222,9 +267,10 @@ class MugenBridge(QObject):
     @pyqtSlot(result=str)
     def getLogs(self):
         try:
-            if os.path.exists(self.logs_path) and os.path.getsize(self.logs_path) > 0:
-                with open(self.logs_path, "r") as f:
-                    return f.read()
+            with self.log_lock:
+                logs = self._read_logs_unlocked()
+                self._write_logs_unlocked(logs[:100])
+                return json.dumps(logs[:100], ensure_ascii=False)
         except Exception as e:
             print(f"[Bridge Error] Failed to read logs: {e}")
         return "[]"
@@ -232,8 +278,8 @@ class MugenBridge(QObject):
     @pyqtSlot()
     def clearLogs(self):
         try:
-            with open(self.logs_path, "w") as f:
-                json.dump([], f)
+            with self.log_lock:
+                self._write_logs_unlocked([])
             self.write_log("System", "system", "Flush Database // Log database cleared.", "warning")
         except Exception as e:
             print(f"[Bridge Error] Failed to flush logs: {e}")

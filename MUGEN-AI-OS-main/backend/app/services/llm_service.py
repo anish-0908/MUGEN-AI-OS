@@ -1,12 +1,13 @@
 import asyncio
 import logging
 from typing import List, Dict, Any
-from groq import Groq
+import httpx
 from backend.app.core.config import settings
 from backend.app.core.security import APIKeyRotator, ConfigurationError
 
 logger = logging.getLogger("jarvis.llm_service")
 
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 RATE_LIMIT_KEYWORDS = ["rate limit", "rate_limit", "too many requests", "quota", "429"]
 MODEL_ERROR_KEYWORDS = ["model", "not found", "does not exist", "invalid model", "decommissioned"]
 
@@ -59,19 +60,21 @@ async def execute_groq_completion(
         for attempt in range(max_attempts):
             api_key = await rotator.get_next_key()
             try:
-                client = Groq(api_key=api_key)
-                loop = asyncio.get_running_loop()
-
-                def sync_call():
-                    return client.chat.completions.create(
-                        model=selected_model,
-                        messages=messages,
-                        temperature=temperature,
-                        max_tokens=max_tokens
-                    )
-
-                completion = await loop.run_in_executor(None, sync_call)
-                return completion.choices[0].message.content
+                payload = {
+                    "model": selected_model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                }
+                headers = {
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                }
+                async with httpx.AsyncClient(timeout=90.0, trust_env=False) as client:
+                    response = await client.post(GROQ_CHAT_URL, headers=headers, json=payload)
+                response.raise_for_status()
+                result = response.json()
+                return result["choices"][0]["message"]["content"]
             except Exception as e:
                 last_error = e
                 err_msg = str(e).lower()
