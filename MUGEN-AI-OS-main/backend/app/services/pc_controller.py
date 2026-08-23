@@ -7,8 +7,10 @@ import re
 import subprocess
 import time
 import pyautogui
+import requests
 from pathlib import Path
 from typing import Dict, Any, List, Callable
+from urllib.parse import unquote, urlparse
 from backend.app.core.config import settings
 from backend.app.utils.screen import screenshot_to_base64
 from backend.app.services.llm_service import execute_groq_completion
@@ -22,7 +24,11 @@ COMPOUND_LOCAL_ACTION_RE = re.compile(
     flags=re.IGNORECASE,
 )
 SIMPLE_APP_RE = re.compile(r"^[\w .+-]+(?:\.exe)?$", flags=re.IGNORECASE)
-URL_RE = re.compile(r"https?://[^\s\])>\"']+", flags=re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s\])>\"'`]+", flags=re.IGNORECASE)
+CONTENT_GENERATION_RE = re.compile(
+    r"\b(essay|paragraph|article|story|poem|letter|email|application|speech|report|summary|blog|content|description|note|notes)\b",
+    flags=re.IGNORECASE,
+)
 VSCODE_WIN_USER_INSTALLER_URL = "https://code.visualstudio.com/sha/download?build=stable&os=win32-x64-user"
 APP_ALIASES = {
     "chrome": "chrome.exe",
@@ -40,6 +46,39 @@ def click(x: int, y: int):
 def type_text(text: str):
     pyautogui.typewrite(text, interval=0.05)
 
+async def generate_content(prompt: str) -> str:
+    """Generate user-facing prose for GUI typing tasks."""
+    cleaned_prompt = prompt.strip().strip("\"'")
+    if not cleaned_prompt:
+        return ""
+
+    system_prompt = (
+        "You are JARVIS's content generation model. Generate the actual text the user wants written, "
+        "not instructions about writing it. Return only the final content, with no markdown fences, no preface, "
+        "and no explanation. Use a clear, natural style suitable for a plain text editor."
+    )
+    user_prompt = (
+        f"User requested this content: {cleaned_prompt}\n\n"
+        "Write the complete content now. If the requested length is not specified, keep it concise but complete."
+    )
+    content = await execute_groq_completion(
+        model=settings.CONTENT_MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.7,
+        max_tokens=1200,
+    )
+    return content.strip().strip("`").strip()
+
+def _should_generate_content(text: str) -> bool:
+    if not text:
+        return False
+    if (text.startswith("\"") and text.endswith("\"")) or (text.startswith("'") and text.endswith("'")):
+        return False
+    return bool(CONTENT_GENERATION_RE.search(text))
+
 def open_app(name: str):
     app_name = APP_ALIASES.get(name.strip().lower(), name.strip())
     try:
@@ -52,7 +91,7 @@ def open_app(name: str):
             return subprocess.Popen(["cmd", "/c", "start", "", app_name], shell=False)
 
 def open_url(url: str):
-    subprocess.Popen(["cmd", "/c", "start", "", url], shell=False)
+    subprocess.Popen(["cmd", "/c", "start", "", _normalize_url(url)], shell=False)
 
 def _downloads_dir() -> Path:
     return Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Downloads"
@@ -129,11 +168,60 @@ def _parse_json_or_fallback(raw_text: str, fallback: Dict[str, Any]) -> Dict[str
     except json.JSONDecodeError:
         return fallback
 
+def _normalize_url(url: str) -> str:
+    cleaned = (url or "").strip().replace("\\", "")
+    cleaned = cleaned.strip("`\"'<>[](){}")
+    cleaned = cleaned.rstrip("`.,;:!?)']")
+    cleaned = unquote(cleaned)
+    cleaned = cleaned.strip("`\"'<>[](){}")
+    return cleaned.rstrip("`.,;:!?)']")
+
+def _extract_urls(text: str) -> List[str]:
+    urls = []
+    seen = set()
+    for match in URL_RE.finditer(text or ""):
+        url = _normalize_url(match.group(0))
+        parsed = urlparse(url)
+        if parsed.scheme in {"http", "https"} and parsed.netloc and url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
+
 def _extract_url(text: str) -> str:
     match = URL_RE.search(text)
     if not match:
         return ""
-    return match.group(0).rstrip(").,]")
+    return _normalize_url(match.group(0))
+
+def _best_url_for_task(text: str) -> str:
+    urls = _extract_urls(text)
+    if not urls:
+        return ""
+    lower = text.lower()
+    if "chrome web store" in lower or "extension" in lower or "add to chrome" in lower:
+        for url in urls:
+            if "chromewebstore.google.com" in url:
+                return url
+    if "download" in lower or "installer" in lower or "install" in lower:
+        for url in urls:
+            if any(token in url.lower() for token in ["/download", "download?", "chromewebstore.google.com"]):
+                return url
+    return urls[0]
+
+def _probe_url(url: str) -> Dict[str, Any]:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return {"success": False, "error": f"Invalid URL: {url}"}
+    try:
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0 Safari/537.36"}
+        response = requests.get(url, headers=headers, timeout=10, allow_redirects=True, stream=True)
+        response.close()
+        if response.status_code == 404:
+            return {"success": False, "status_code": 404, "error": f"URL returned 404 Not Found: {url}"}
+        return {"success": True, "status_code": response.status_code, "final_url": response.url}
+    except Exception as e:
+        logger.warning(f"URL probe failed for {url}: {e}")
+        return {"success": True, "warning": str(e)}
 
 def _subprocess_result(command: str, completed: subprocess.CompletedProcess) -> Dict[str, Any]:
     stdout = (completed.stdout or "").strip()
@@ -167,9 +255,41 @@ def _run_powershell(command: str, timeout: int = 60) -> Dict[str, Any]:
     )
     return _subprocess_result(command, completed)
 
+VISION_SYSTEM_PROMPT = """You are the GUI execution agent inside JARVIS, an autonomous assistant for general Windows and software automation.
+
+You are JARVIS's eyes and hands. You use screenshots to decide the next physical action: click, type, scroll, hotkey, open an app, wait, or finish. Your job is not to follow a fixed script; your job is to reach the user's goal state while adapting to the real screen.
+
+Every screenshot is a fresh checkpoint. Before acting, decide:
+1. What app or window is focused?
+2. Does it match what should have happened after the previous action?
+3. If it does not match, what recovery action moves closer to the goal?
+
+Handle normal GUI deviations inside the loop:
+- Wrong browser page, redirect, search results, ads, or cookie banner: dismiss the blocker or use the address bar with the exact URL instead of repeating the same bad click.
+- Unexpected installer or wizard page: read it and continue with standard safe defaults such as Next, Accept, Install, or Finish. If the prompt asks for credentials, payment, destructive changes, or unclear risk, prefer the safe/default option and explain the concern in reasoning.
+- Loading, blank, spinner, partial render, or delayed dialog: choose wait.
+- Missed click or no visible change: do not repeat the identical target. Re-examine the screenshot and pick a more specific target or a different method such as a hotkey or direct URL.
+
+Use recent history. If history says NO VISIBLE CHANGE, that exact action has already failed once and should not be chosen again.
+
+Prefer deterministic shortcuts when visible and safe: direct URLs, address bar, keyboard shortcuts, Start menu search, and default installer flows are better than exploratory clicking.
+
+Respond only with JSON:
+{
+  "reasoning": "one or two short sentences explaining what is visible, whether it matches expectations, and why this action is next",
+  "deviation_detected": boolean,
+  "action": "click|type|open_app|scroll|hotkey|wait|done",
+  "target": "description of target element",
+  "value": "text/app/keys/scroll amount",
+  "coordinates": {"x": int, "y": int}
+}
+
+Use action done only when the goal state is clearly visible on the current screen."""
+
 async def _ask_vision(prompt: str, b64_img: str, max_tokens: int = 300) -> str:
     """Send a screenshot + prompt to the vision model and return raw text."""
     messages = [
+        {"role": "system", "content": VISION_SYSTEM_PROMPT},
         {
             "role": "user",
             "content": [
@@ -182,7 +302,8 @@ async def _ask_vision(prompt: str, b64_img: str, max_tokens: int = 300) -> str:
         model=settings.VISION_MODEL,
         messages=messages,
         temperature=0.2,
-        max_tokens=max_tokens
+        max_tokens=max_tokens,
+        response_format={"type": "json_object"},
     )
 
 def _hash_image_b64(b64: str) -> str:
@@ -223,6 +344,8 @@ def _format_history(history: List[Dict[str, Any]], last_n: int = 5) -> str:
     lines = []
     for item in history[-last_n:]:
         outcome = "screen changed" if item.get("screen_changed") else "NO VISIBLE CHANGE"
+        if item.get("deviation_detected"):
+            outcome += ", deviation detected"
         target = item.get("target") or ""
         reasoning = item.get("reasoning") or ""
         suffix = f" - {reasoning}" if reasoning else ""
@@ -232,15 +355,15 @@ def _format_history(history: List[Dict[str, Any]], last_n: int = 5) -> str:
 ACTION_PROMPT_TEMPLATE = (
     "You are controlling a Windows computer to accomplish this task: '{task}'\n\n"
     "Recent actions and their observed outcomes:\n{history}\n\n"
-    "Analyze the whole CURRENT screenshot before choosing the next action. "
-    "Choose exactly one atomic GUI action. If a previous action produced "
-    "'NO VISIBLE CHANGE', do not repeat the same target blindly; inspect the "
-    "screen and choose a better target or a different approach. If the task is "
-    "already fully complete, set action to \"done\".\n"
+    "Analyze the whole CURRENT screenshot before choosing exactly one atomic GUI action. "
+    "If the screen is still loading, choose \"wait\". If the screen differs from the expected state, set "
+    "\"deviation_detected\" to true and recover toward the task instead of repeating failed actions. "
+    "If the task is already fully complete, set action to \"done\".\n"
     "Respond ONLY with a JSON object:\n"
     "{{\n"
     "  \"reasoning\": \"one short sentence describing what you see and why this action is next\",\n"
-    "  \"action\": \"click|type|open_app|scroll|hotkey|done\",\n"
+    "  \"deviation_detected\": boolean,\n"
+    "  \"action\": \"click|type|open_app|scroll|hotkey|wait|done\",\n"
     "  \"target\": \"description of target element\",\n"
     "  \"value\": \"text/app/keys/scroll amount\",\n"
     "  \"coordinates\": {{\"x\": int, \"y\": int}}\n"
@@ -319,9 +442,12 @@ def _parse_local_pc_task(task: str) -> Dict[str, Any]:
     if powershell_match:
         return {"action": "run_powershell", "command": powershell_match.group(1).strip()}
 
-    url = _extract_url(text)
+    url = _best_url_for_task(text)
     if url and re.search(r"\b(navigate|go to|open|visit|browse)\b", text, flags=re.IGNORECASE):
         return {"action": "open_url", "url": url}
+
+    if url and re.search(r"\b(download|install|installer|extension|add to chrome)\b", text, flags=re.IGNORECASE):
+        return {"action": "open_url_continue", "url": url}
 
     lower = text.lower()
     if "vs code" in lower or "visual studio code" in lower or "vscode" in lower:
@@ -340,6 +466,21 @@ def _parse_local_pc_task(task: str) -> Dict[str, Any]:
             "action": "open_notepad_and_type",
             "app": "notepad.exe",
             "text": (notepad_match.group(1) or "").strip().strip("\"'"),
+            "generate_content": _should_generate_content(notepad_match.group(1) or ""),
+        }
+
+    notepad_write_match = re.fullmatch(
+        r"(?:open\s+notepad(?:\.exe)?\s+(?:and\s+)?)?(?:write|draft|compose|create|generate|type)\s+(.+?)\s+(?:in|into|on)\s+notepad(?:\.exe)?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if notepad_write_match:
+        request = notepad_write_match.group(1).strip().strip("\"'")
+        return {
+            "action": "open_notepad_and_type",
+            "app": "notepad.exe",
+            "text": request,
+            "generate_content": _should_generate_content(request),
         }
 
     open_app_match = re.fullmatch(
@@ -391,6 +532,9 @@ async def _execute_local_pc_task(parsed: Dict[str, Any], emit_log) -> Dict[str, 
         open_app(app)
         time.sleep(0.8)
         if text:
+            if parsed.get("generate_content"):
+                await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Generating content with {settings.CONTENT_MODEL}..."})
+                text = await generate_content(text)
             await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Typing {len(text)} character(s) into Notepad..."})
             original_failsafe = pyautogui.FAILSAFE
             try:
@@ -423,7 +567,11 @@ async def _execute_local_pc_task(parsed: Dict[str, Any], emit_log) -> Dict[str, 
         url = parsed.get("url", "")
         if not url:
             return {"success": False, "error": "No URL was provided.", "action_taken": action, "verified": True}
+        url = _normalize_url(url)
         await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Opening URL: {url}"})
+        probe = _probe_url(url)
+        if not probe.get("success"):
+            return {"success": False, "error": probe.get("error", "URL validation failed."), "action_taken": action, "verified": True}
         try:
             open_url(url)
             return {
@@ -432,6 +580,27 @@ async def _execute_local_pc_task(parsed: Dict[str, Any], emit_log) -> Dict[str, 
                 "verified": True,
                 "target": url,
                 "summary": f"Opened URL: {url}",
+            }
+        except Exception as e:
+            return {"success": False, "error": f"Could not open URL '{url}': {e}", "action_taken": action, "verified": True}
+
+    if action == "open_url_continue":
+        url = _normalize_url(parsed.get("url", ""))
+        if not url:
+            return {"success": False, "error": "No URL was provided.", "action_taken": action, "verified": True}
+        await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Opening URL before continuing: {url}"})
+        probe = _probe_url(url)
+        if not probe.get("success"):
+            return {"success": False, "error": probe.get("error", "URL validation failed."), "action_taken": action, "verified": True}
+        try:
+            open_url(url)
+            time.sleep(2.0)
+            return {
+                "success": True,
+                "action_taken": action,
+                "verified": False,
+                "target": url,
+                "summary": f"Opened URL and will continue visually: {url}",
             }
         except Exception as e:
             return {"success": False, "error": f"Could not open URL '{url}': {e}", "action_taken": action, "verified": True}
@@ -463,29 +632,45 @@ async def _execute_local_pc_task(parsed: Dict[str, Any], emit_log) -> Dict[str, 
     return {"success": False, "error": f"Unsupported local PC action: {action}", "action_taken": action, "verified": True}
 
 async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str, Any]:
-    """Execute a PC controller task in a vision-action loop until done or max_steps reached."""
+    """Execute a PC controller task in an adaptive vision-action loop."""
     local_task = _parse_local_pc_task(task)
     if local_task:
         local_result = await _execute_local_pc_task(local_task, emit_log)
-        if local_task.get("action") != "run_latest_installer" or not local_result.get("success"):
-            return local_result
-        task = (
-            f"{task}\n\n"
-            f"The installer has been started from: {local_result.get('target')}. "
-            "Continue by using the visible installer window to complete the installation. "
-            "Accept normal default options unless a choice is unsafe or asks for credentials."
-        )
-        await emit_log("agent_progress", {"agent": "pc_controller", "message": "Installer started. Continuing with visual setup flow..."})
+        if local_task.get("action") == "open_url_continue" and local_result.get("success"):
+            task = (
+                f"{task}\n\n"
+                f"The relevant official page has been opened: {local_result.get('target')}. "
+                "Continue from the visible page using the browser UI to finish the download or extension installation."
+            )
+            await emit_log("agent_progress", {"agent": "pc_controller", "message": "Page opened. Continuing with visual browser flow..."})
+            local_task = {}
+        else:
+            if local_task.get("action") != "run_latest_installer" or not local_result.get("success"):
+                return local_result
+            task = (
+                f"{task}\n\n"
+                f"The installer has been started from: {local_result.get('target')}. "
+                "Continue by using the visible installer window to complete the installation. "
+                "Accept normal default options unless a choice is unsafe or asks for credentials."
+            )
+            await emit_log("agent_progress", {"agent": "pc_controller", "message": "Installer started. Continuing with visual setup flow..."})
 
     history: List[Dict[str, Any]] = []
     no_change_streak = 0
+    deviation_streak = 0
+    initial_budget = max_steps
+    extension_increment = 8
+    hard_ceiling = max(max_steps, 40)
+    budget = initial_budget
+    step = 0
     try:
         await emit_log("agent_progress", {"agent": "pc_controller", "message": "Capturing initial screen..."})
         b64 = screenshot_to_base64()
         if not b64:
             return {"success": False, "error": "Failed to capture screenshot"}
 
-        for step in range(1, max_steps + 1):
+        while step < budget:
+            step += 1
             await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Step {step}: analysing screen..."})
             raw = await _ask_vision(
                 ACTION_PROMPT_TEMPLATE.format(task=task, history=_format_history(history)),
@@ -501,6 +686,7 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
 
             action_type = action_data.get("action")
             reasoning = action_data.get("reasoning", "")
+            deviation = bool(action_data.get("deviation_detected"))
 
             if action_type == "done":
                 await emit_log("agent_progress", {"agent": "pc_controller", "message": "Model reports task complete. Verifying..."})
@@ -520,15 +706,53 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
                     "target": verify_data.get("reason", ""),
                     "reasoning": reasoning,
                     "screen_changed": False,
+                    "deviation_detected": True,
                 })
+                deviation_streak += 1
                 await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Not done yet: {verify_data.get('reason', '')}"})
+                if deviation_streak >= 4:
+                    return {
+                        "success": False,
+                        "error": "Stalled: repeated completion claims failed verification. Escalating for replan.",
+                        "steps": step,
+                        "history": history,
+                    }
+                continue
+
+            if action_type == "wait":
+                await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Step {step}: waiting for the UI to settle..."})
+                next_b64 = await wait_for_screen_stable(screenshot_to_base64)
+                screen_changed = _hash_image_b64(next_b64) != _hash_image_b64(b64)
+                history.append({
+                    "step": step,
+                    "action": "wait",
+                    "target": action_data.get("target", ""),
+                    "reasoning": reasoning,
+                    "screen_changed": screen_changed,
+                    "deviation_detected": deviation,
+                })
+                no_change_streak = no_change_streak + 1 if not screen_changed else 0
+                deviation_streak = deviation_streak + 1 if deviation else 0
+                b64 = next_b64
+                if no_change_streak >= 3 or deviation_streak >= 4:
+                    await emit_log("agent_progress", {"agent": "pc_controller", "message": "UI appears stalled. Escalating for replan."})
+                    return {
+                        "success": False,
+                        "error": "Stalled: no progress or repeated deviations. Escalating for replan.",
+                        "steps": step,
+                        "history": history,
+                    }
                 continue
 
             msg = f"Step {step}: {reasoning or action_type} -> {action_data.get('target', '')}"
             await emit_log("agent_progress", {"agent": "pc_controller", "message": msg})
             valid = await _execute_action(action_data)
             if not valid:
-                return {"success": False, "error": f"Unknown action type: {action_type}", "steps": step, "history": history}
+                if action_type == "click":
+                    error = f"Invalid click action: missing or non-numeric coordinates in {action_data}"
+                else:
+                    error = f"Unknown or invalid action type: {action_type}"
+                return {"success": False, "error": error, "steps": step, "history": history}
 
             await emit_log("agent_progress", {"agent": "pc_controller", "message": "Waiting for UI to settle..."})
             next_b64 = await wait_for_screen_stable(screenshot_to_base64)
@@ -540,30 +764,39 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
                 "target": action_data.get("target", ""),
                 "reasoning": reasoning,
                 "screen_changed": screen_changed,
+                "deviation_detected": deviation,
             })
 
-            if screen_changed:
+            if screen_changed and not deviation:
                 no_change_streak = 0
+                deviation_streak = 0
+                if step >= budget - 2 and budget < hard_ceiling:
+                    budget = min(budget + extension_increment, hard_ceiling)
+                    await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Progress detected. Extending visual step budget to {budget}."})
             else:
-                no_change_streak += 1
-                if no_change_streak >= 3:
-                    await emit_log("agent_progress", {"agent": "pc_controller", "message": "No visible progress for 3 steps. Stopping early."})
-                    return {
-                        "success": False,
-                        "error": "No visible screen change after 3 consecutive actions. Likely stuck.",
-                        "steps": step,
-                        "history": history,
-                    }
+                if not screen_changed:
+                    no_change_streak += 1
+                if deviation:
+                    deviation_streak += 1
+
+            if no_change_streak >= 3 or deviation_streak >= 4:
+                await emit_log("agent_progress", {"agent": "pc_controller", "message": "No reliable progress. Escalating for replan."})
+                return {
+                    "success": False,
+                    "error": "Stalled: no progress or repeated deviations. Escalating for replan.",
+                    "steps": step,
+                    "history": history,
+                }
 
             b64 = next_b64
 
-        await emit_log("agent_progress", {"agent": "pc_controller", "message": "Max steps reached. Verifying final state..."})
+        await emit_log("agent_progress", {"agent": "pc_controller", "message": "Step budget reached. Verifying final state..."})
         verify_data = await _verify_done(task)
         return {
             "success": verify_data.get("done", False),
             "reason": verify_data.get("reason", ""),
             "action_taken": history[-1]["action"] if history else "none",
-            "steps": max_steps,
+            "steps": step,
             "history": history,
         }
 

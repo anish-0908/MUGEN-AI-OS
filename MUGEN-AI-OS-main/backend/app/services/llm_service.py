@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import socket
 from typing import List, Dict, Any
 import httpx
 from backend.app.core.config import settings
@@ -10,12 +11,34 @@ logger = logging.getLogger("jarvis.llm_service")
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 RATE_LIMIT_KEYWORDS = ["rate limit", "rate_limit", "too many requests", "quota", "429"]
 MODEL_ERROR_KEYWORDS = ["model", "not found", "does not exist", "invalid model", "decommissioned"]
+NETWORK_ERROR_KEYWORDS = [
+    "getaddrinfo failed",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "nodename nor servname provided",
+    "connection refused",
+    "connect timeout",
+    "timed out",
+    "network is unreachable",
+    "cannot connect",
+    "all connection attempts failed",
+]
+
+class ProviderNetworkError(ConfigurationError):
+    """Raised when the model provider cannot be reached at the network layer."""
+
+def _is_provider_network_error(error: Exception) -> bool:
+    if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, socket.gaierror)):
+        return True
+    err_msg = str(error).lower()
+    return any(keyword in err_msg for keyword in NETWORK_ERROR_KEYWORDS)
 
 def _fallback_for_model(model: str) -> str:
     fallback_map = {
         settings.ORCHESTRATOR_MODEL: settings.ORCHESTRATOR_MODEL_FALLBACK,
         settings.FAST_MODEL: settings.FAST_MODEL_FALLBACK,
         settings.CODE_MODEL: settings.CODE_MODEL_FALLBACK,
+        settings.CONTENT_MODEL: settings.CONTENT_MODEL_FALLBACK,
         settings.VISION_MODEL: settings.VISION_MODEL_FALLBACK,
     }
     fallback = fallback_map.get(model, "")
@@ -29,7 +52,8 @@ async def execute_groq_completion(
     model: str, 
     messages: List[Dict[str, str]], 
     temperature: float = 0.2, 
-    max_tokens: int = 300
+    max_tokens: int = 300,
+    response_format: Dict[str, str] = None,
 ) -> str:
     """
     Execute a Groq chat completion using the concurrency-safe key rotator.
@@ -66,6 +90,8 @@ async def execute_groq_completion(
                     "temperature": temperature,
                     "max_tokens": max_tokens,
                 }
+                if response_format:
+                    payload["response_format"] = response_format
                 headers = {
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
@@ -79,6 +105,12 @@ async def execute_groq_completion(
                 last_error = e
                 err_msg = str(e).lower()
                 logger.warning(f"Groq API call failed (attempt {attempt+1}/{max_attempts}): {e}")
+
+                if _is_provider_network_error(e):
+                    raise ProviderNetworkError(
+                        "Model provider network failure: could not reach api.groq.com. "
+                        "Check internet access, DNS, firewall/proxy/VPN settings, and HTTPS access to port 443."
+                    ) from e
 
                 # Check if this is a permanent authentication error
                 is_auth_error = any(kw in err_msg for kw in ["unauthorized", "invalid_api_key", "api key is invalid", "forbidden", "authentication", "401", "403"])

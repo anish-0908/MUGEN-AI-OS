@@ -1,6 +1,7 @@
 import time
 import operator
 import logging
+import json
 from typing import TypedDict, Annotated, Dict, Any, List, Optional
 from langgraph.graph import StateGraph, END, START
 
@@ -256,7 +257,14 @@ async def verify_node(state: JARVISState) -> Dict[str, Any]:
         if state["retry_count"] < settings.MAX_RETRIES:
             new_retry = state["retry_count"] + 1
             await emit_progress(state, f"Retrying task (Attempt {new_retry}/{settings.MAX_RETRIES})...", "system")
-            replan = await replan_after_failure(state["task_plan"], task, reason)
+            failure_context = {
+                "reason": reason,
+                "result": res,
+                "history": res.get("history", []),
+                "last_action": res.get("action_taken", ""),
+                "steps": res.get("steps"),
+            }
+            replan = await replan_after_failure(state["task_plan"], task, json.dumps(failure_context, default=str))
             return {
                 "retry_count": new_retry,
                 "task_plan": replan,

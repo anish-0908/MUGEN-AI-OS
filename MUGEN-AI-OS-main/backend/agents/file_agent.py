@@ -4,10 +4,16 @@ import csv
 import json
 import logging
 import re
+import httpx
 from typing import Dict, Any, List
-from backend.config import WORKSPACE_DIR
+from backend.config import WORKSPACE_DIR, GROQ_API_KEY, GROQ_CHAT_URL, CONTENT_MODEL
 
 logger = logging.getLogger("jarvis.file_agent")
+
+CONTENT_GENERATION_RE = re.compile(
+    r"\b(essay|paragraph|article|story|poem|letter|email|application|speech|report|summary|blog|content|description|note|notes)\b",
+    flags=re.IGNORECASE,
+)
 
 def _resolve_path(path: str) -> str:
     """Ensure path is resolved, treating relative paths as relative to WORKSPACE_DIR."""
@@ -39,6 +45,41 @@ def write_file(path: str, content: str) -> dict:
     except Exception as e:
         logger.error(f"write_file failed: {e}")
         return {"success": False, "error": str(e)}
+
+def _should_generate_content(content: str) -> bool:
+    if not content:
+        return False
+    if (content.startswith("\"") and content.endswith("\"")) or (content.startswith("'") and content.endswith("'")):
+        return False
+    return bool(CONTENT_GENERATION_RE.search(content))
+
+async def _generate_file_content(prompt: str) -> str:
+    system_prompt = (
+        "You are JARVIS's content generation model. Generate the actual text the user wants written to a file, "
+        "not instructions about writing it. Return only the final content, with no markdown fences, no preface, "
+        "and no explanation."
+    )
+    payload = {
+        "model": CONTENT_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"User requested this content: {prompt}\n\nWrite the complete content now. If no length is specified, keep it concise but complete."},
+        ],
+        "temperature": 0.7,
+        "max_tokens": 1200,
+    }
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+    async with httpx.AsyncClient(timeout=90.0, trust_env=False) as client:
+        response = await client.post(GROQ_CHAT_URL, headers=headers, json=payload)
+    response.raise_for_status()
+    result = response.json()
+    return result["choices"][0]["message"]["content"].strip().strip("`").strip()
+
+async def _prepare_content(content: str, emit_log) -> str:
+    if _should_generate_content(content):
+        await emit_log("agent_progress", {"agent": "file_agent", "message": f"Generating file content with {CONTENT_MODEL}..."})
+        return await _generate_file_content(content)
+    return content
 
 def append_file(path: str, content: str) -> dict:
     """Append content to a file."""
@@ -192,8 +233,10 @@ async def execute_file_task(task: str, emit_log) -> dict:
             if op == "read":
                 return read_file(data["path"])
             elif op == "write":
+                data["content"] = await _prepare_content(data["content"], emit_log)
                 return write_file(data["path"], data["content"])
             elif op == "append":
+                data["content"] = await _prepare_content(data["content"], emit_log)
                 return append_file(data["path"], data["content"])
             elif op == "move":
                 return move_file(data["src"], data["dst"])
@@ -248,6 +291,7 @@ async def execute_file_task(task: str, emit_log) -> dict:
                 content = content_match.group(1)
             else:
                 content = task # fallback to task itself as content or empty
+            content = await _prepare_content(content, emit_log)
             return write_file(path, content)
 
     # Read file

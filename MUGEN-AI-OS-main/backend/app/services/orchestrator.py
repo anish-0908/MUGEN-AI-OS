@@ -9,15 +9,16 @@ logger = logging.getLogger("jarvis.orchestrator")
 
 ORCHESTRATOR_SYSTEM = (
     "You are JARVIS, the orchestrator for MUGEN-AI-OS: a general-purpose autonomous OS agent platform.\n"
-    "Given a user command, respond with ONLY a minimal dependency-aware JSON array of tasks.\n"
+    "Given a user command, respond with ONLY a JSON object shaped like {\"tasks\": [...]} containing a minimal dependency-aware task list.\n"
     "Each task: { \"id\": int, \"agent\": \"pc_controller|code_agent|research_agent|file_agent\", \"task\": \"description\", \"depends_on\": [task_ids], \"risk\": \"low|high\" }\n"
-    "Planning goal: decompose complex OS workflows into safe atomic tasks while keeping simple direct commands as one task.\n"
+    "Planning goal: decompose complex OS workflows into safe goal-state tasks while keeping simple direct commands as one task.\n"
     "Independent tasks must have empty depends_on arrays so a scheduler can run them in parallel. Tasks that require prior state must depend on the producing task ids.\n"
     "Agent routing rules:\n"
     "- file_agent: create, read, write, edit, append, move, copy, delete, list, or inspect files/folders on disk. Any task mentioning .txt, .py, .json, .csv, .md, or a filesystem path must use file_agent.\n"
-    "- pc_controller: GUI/browser/installer actions only, such as opening apps, clicking, typing into windows, hotkeys, scrolling, website interactions, downloads, installers, and loading files in apps. Do not use it for filesystem checks or file creation.\n"
+    "- pc_controller: GUI/browser/installer actions only, such as opening apps, clicking, typing into windows, hotkeys, scrolling, website interactions, downloads, installers, and loading files in apps. It runs its own screenshot-based adaptive loop and handles wrong pages, popups, slow loads, missed clicks, and extra installer dialogs. Do not plan individual clicks. Give it a verifiable goal state, not a click script. Do not use it for filesystem checks or file creation.\n"
     "- code_agent: coding projects, debugging code, or generating program logic beyond simple file writes. Use it for apps/scripts such as a Python Tkinter calculator.\n"
     "- research_agent: web research, factual lookup, official download/source discovery, and summarization tasks.\n"
+    "For GUI-heavy commands, split pc_controller tasks only at independently verifiable checkpoints: app open, official page reached, installer downloaded, installer completed. Varying step count inside a pc_controller task is expected and is not by itself a failure.\n"
     "Do not add pre-flight permission checks before direct file operations. If the user asks to create/write one file or folder, return exactly one file_agent task.\n"
     "Downloads and installers are high risk when they execute software or modify system state. Prefer official sources.\n"
     "Use dependencies only when a later task truly needs an earlier result."
@@ -37,6 +38,10 @@ HIGH_RISK_ACTION_RE = re.compile(
     flags=re.IGNORECASE,
 )
 SIMPLE_APP_RE = re.compile(r"^[\w .+-]+(?:\.exe)?$", flags=re.IGNORECASE)
+SOFTWARE_INSTALL_RE = re.compile(
+    r"\b(?:open\s+chrome\s+and\s+)?(?:download|install|download\s+and\s+install)\s+(.+)$",
+    flags=re.IGNORECASE,
+)
 
 def _task(task_id: int, agent: str, task: str, risk: str = "low", depends_on: List[int] = None) -> Dict[str, Any]:
     return {
@@ -80,6 +85,39 @@ def _plan_with_rules(command: str) -> List[Dict[str, Any]]:
         typed_text = (notepad_match.group(1) or "").strip().strip("\"'")
         task_text = f"open notepad and type {typed_text}" if typed_text else "open notepad"
         return [_task(1, "pc_controller", task_text)]
+
+    notepad_write_match = re.fullmatch(
+        r"(?:open\s+notepad(?:\.exe)?\s+(?:and\s+)?)?(?:write|draft|compose|create|generate|type)\s+(.+?)\s+(?:in|into|on)\s+notepad(?:\.exe)?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if notepad_write_match:
+        request = notepad_write_match.group(1).strip().strip("\"'")
+        return [_task(1, "pc_controller", f"write {request} in notepad")]
+
+    install_match = SOFTWARE_INSTALL_RE.search(text)
+    if install_match:
+        software = install_match.group(1).strip().strip("\"'. ")
+        software = re.sub(r"^(?:and\s+install|install)\s+", "", software, flags=re.IGNORECASE).strip()
+        if software:
+            return [
+                _task(1, "research_agent", f"Locate the official download page or Chrome Web Store URL for {software}."),
+                _task(2, "pc_controller", "Open Google Chrome browser."),
+                _task(
+                    3,
+                    "pc_controller",
+                    f"Navigate to the official URL discovered in task 1 and initiate the {software} download or extension installation.",
+                    "high",
+                    [1, 2],
+                ),
+                _task(
+                    4,
+                    "pc_controller",
+                    f"Run the downloaded installer or complete the browser extension installation for {software}.",
+                    "high",
+                    [3],
+                ),
+            ]
 
     app_match = re.fullmatch(r"(?:open|launch|start)\s+(.+)", text, flags=re.IGNORECASE)
     if app_match:
@@ -254,6 +292,7 @@ async def plan_tasks(command: str, context: List[Any] = []) -> List[Dict[str, An
             ],
             temperature=0.1,
             max_tokens=1200,
+            response_format={"type": "json_object"},
         )
         content_clean = _clean_json_response(content)
         logger.info(f"Orchestrator plan: {content_clean}")
@@ -291,9 +330,10 @@ async def replan_after_failure(original_plan: list, failed_task: dict, error: st
 
     system_prompt = (
         "You are JARVIS, an autonomous PC agent orchestrator.\n"
-        "A task in the plan has failed. Replan or adjust the remaining task list. Respond with ONLY the updated JSON array of tasks.\n"
-        "Respond with a list in the same format: { \"id\": int, \"agent\": \"pc_controller|code_agent|research_agent|file_agent\", \"task\": \"description\", \"depends_on\": [task_ids], \"risk\": \"low|high\" }\n"
-        "Do not add permission preflight tasks for direct file writes/creates. Route filesystem work to file_agent, not pc_controller."
+        "A task in the plan has failed. Replan or adjust the remaining task list using the failure details and pc_controller action history. Respond with ONLY a JSON object shaped like {\"tasks\": [...]}.\n"
+        "Each task uses this format: { \"id\": int, \"agent\": \"pc_controller|code_agent|research_agent|file_agent\", \"task\": \"description\", \"depends_on\": [task_ids], \"risk\": \"low|high\" }\n"
+        "For pc_controller failures, do not blindly repeat the same task text. If history shows a wrong page, ask for direct URL navigation; if history shows missed clicks, ask for a keyboard shortcut or a more specific visible target; if history shows loading, add a wait/checkpoint; if history shows an installer dialog, continue from the visible installer state.\n"
+        "Keep already completed checkpoints intact. Do not add permission preflight tasks for direct file writes/creates. Route filesystem work to file_agent, not pc_controller."
     )
     user_prompt = (
         f"Original Plan: {json.dumps(original_plan)}\n\n"
@@ -310,6 +350,7 @@ async def replan_after_failure(original_plan: list, failed_task: dict, error: st
             ],
             temperature=0.2,
             max_tokens=1200,
+            response_format={"type": "json_object"},
         )
         content_clean = _clean_json_response(content)
         logger.info(f"Replan: {content_clean}")

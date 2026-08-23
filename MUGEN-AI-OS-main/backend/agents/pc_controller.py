@@ -2,17 +2,42 @@ import json
 import asyncio
 import hashlib
 import logging
+import re
 import subprocess
 import pyautogui
 import httpx
 from typing import Dict, Any, List, Callable
-from backend.config import GROQ_API_KEY, VISION_MODEL, GROQ_CHAT_URL
+from backend.config import GROQ_API_KEY, VISION_MODEL, CONTENT_MODEL, GROQ_CHAT_URL
 from backend.tools.screen import screenshot_to_base64
 
 logger = logging.getLogger("jarvis.pc_controller")
 
 # Initialize pyautogui settings
 pyautogui.FAILSAFE = True
+CONTENT_GENERATION_RE = re.compile(
+    r"\b(essay|paragraph|article|story|poem|letter|email|application|speech|report|summary|blog|content|description|note|notes)\b",
+    flags=re.IGNORECASE,
+)
+
+VISION_SYSTEM_PROMPT = """You are the GUI execution agent inside JARVIS, an autonomous assistant for general Windows and software automation.
+
+You are JARVIS's eyes and hands. You use screenshots to decide the next physical action: click, type, scroll, hotkey, open an app, wait, or finish. Your job is not to follow a fixed script; your job is to reach the user's goal state while adapting to the real screen.
+
+Every screenshot is a fresh checkpoint. Before acting, decide what app or window is focused, whether it matches what should have happened after the previous action, and what recovery action moves closer to the goal if it does not match.
+
+Handle normal GUI deviations inside the loop: wrong pages, redirects, cookie banners, unexpected installer pages, slow loads, missed clicks, and no visible changes. Use direct URLs, keyboard shortcuts, safe installer defaults, or wait when those are the best next moves. Do not repeat an identical action after history says NO VISIBLE CHANGE.
+
+Respond only with JSON:
+{
+  "reasoning": "one or two short sentences explaining what is visible, whether it matches expectations, and why this action is next",
+  "deviation_detected": boolean,
+  "action": "click|type|open_app|scroll|hotkey|wait|done",
+  "target": "description of target element",
+  "value": "text/app/keys/scroll amount",
+  "coordinates": {"x": int, "y": int}
+}
+
+Use action done only when the goal state is clearly visible on the current screen."""
 
 def click(x: int, y: int):
     pyautogui.click(x, y)
@@ -55,6 +80,84 @@ def _parse_json_or_fallback(raw_text: str, fallback: Dict[str, Any]) -> Dict[str
     except json.JSONDecodeError:
         return fallback
 
+def _should_generate_content(text: str) -> bool:
+    if not text:
+        return False
+    if (text.startswith("\"") and text.endswith("\"")) or (text.startswith("'") and text.endswith("'")):
+        return False
+    return bool(CONTENT_GENERATION_RE.search(text))
+
+def _parse_notepad_content_task(task: str) -> Dict[str, Any]:
+    text = task.strip()
+    direct = re.fullmatch(
+        r"open\s+notepad(?:\.exe)?(?:\s+and\s+type\s+(.+))?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if direct:
+        content_request = (direct.group(1) or "").strip().strip("\"'")
+        return {"text": content_request, "generate_content": _should_generate_content(direct.group(1) or "")}
+
+    write_match = re.fullmatch(
+        r"(?:open\s+notepad(?:\.exe)?\s+(?:and\s+)?)?(?:write|draft|compose|create|generate|type)\s+(.+?)\s+(?:in|into|on)\s+notepad(?:\.exe)?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if write_match:
+        content_request = write_match.group(1).strip().strip("\"'")
+        return {"text": content_request, "generate_content": _should_generate_content(content_request)}
+
+    return {}
+
+async def _generate_content(api_key: str, prompt: str) -> str:
+    system_prompt = (
+        "You are JARVIS's content generation model. Generate the actual text the user wants written, "
+        "not instructions about writing it. Return only the final content, with no markdown fences, no preface, "
+        "and no explanation. Use a clear, natural style suitable for a plain text editor."
+    )
+    payload = {
+        "model": CONTENT_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"User requested this content: {prompt}\n\nWrite the complete content now. If no length is specified, keep it concise but complete."},
+        ],
+        "temperature": 0.7,
+        "max_tokens": 1200,
+    }
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    async with httpx.AsyncClient(timeout=90.0, trust_env=False) as client:
+        response = await client.post(GROQ_CHAT_URL, headers=headers, json=payload)
+    response.raise_for_status()
+    result = response.json()
+    return result["choices"][0]["message"]["content"].strip().strip("`").strip()
+
+async def _execute_notepad_content_task(task: str, emit_log) -> Dict[str, Any]:
+    parsed = _parse_notepad_content_task(task)
+    if not parsed:
+        return {}
+    text = parsed.get("text", "")
+    await emit_log("agent_progress", {"agent": "pc_controller", "message": "Opening Notepad..."})
+    open_app("notepad.exe")
+    await asyncio.sleep(0.8)
+    if text:
+        if parsed.get("generate_content"):
+            await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Generating content with {CONTENT_MODEL}..."})
+            text = await _generate_content(GROQ_API_KEY, text)
+        await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Typing {len(text)} character(s) into Notepad..."})
+        original_failsafe = pyautogui.FAILSAFE
+        try:
+            pyautogui.FAILSAFE = False
+            type_text(text)
+        finally:
+            pyautogui.FAILSAFE = original_failsafe
+    return {
+        "success": True,
+        "action_taken": "open_notepad_and_type",
+        "verified": True,
+        "output": text,
+        "summary": f"Opened Notepad{f' and typed generated content ({len(text)} characters).' if text else '.'}",
+    }
+
 def _hash_image_b64(b64: str) -> str:
     return hashlib.sha1((b64 or "").encode("utf-8")).hexdigest()
 
@@ -93,6 +196,8 @@ def _format_history(history: List[Dict[str, Any]], last_n: int = 5) -> str:
     lines = []
     for item in history[-last_n:]:
         outcome = "screen changed" if item.get("screen_changed") else "NO VISIBLE CHANGE"
+        if item.get("deviation_detected"):
+            outcome += ", deviation detected"
         target = item.get("target") or ""
         reasoning = item.get("reasoning") or ""
         suffix = f" - {reasoning}" if reasoning else ""
@@ -102,15 +207,15 @@ def _format_history(history: List[Dict[str, Any]], last_n: int = 5) -> str:
 ACTION_PROMPT_TEMPLATE = (
     "You are controlling a Windows computer to accomplish this task: '{task}'\n\n"
     "Recent actions and their observed outcomes:\n{history}\n\n"
-    "Analyze the whole CURRENT screenshot before choosing the next action. "
-    "Choose exactly one atomic GUI action. If a previous action produced "
-    "'NO VISIBLE CHANGE', do not repeat the same target blindly; inspect the "
-    "screen and choose a better target or a different approach. If the task is "
-    "already fully complete, set action to \"done\".\n"
+    "Analyze the whole CURRENT screenshot before choosing exactly one atomic GUI action. "
+    "If the screen is still loading, choose \"wait\". If the screen differs from the expected state, set "
+    "\"deviation_detected\" to true and recover toward the task instead of repeating failed actions. "
+    "If the task is already fully complete, set action to \"done\".\n"
     "Respond ONLY with a JSON object:\n"
     "{{\n"
     "  \"reasoning\": \"one short sentence describing what you see and why this action is next\",\n"
-    "  \"action\": \"click|type|open_app|scroll|hotkey|done\",\n"
+    "  \"deviation_detected\": boolean,\n"
+    "  \"action\": \"click|type|open_app|scroll|hotkey|wait|done\",\n"
     "  \"target\": \"description of target element\",\n"
     "  \"value\": \"text/app/keys/scroll amount\",\n"
     "  \"coordinates\": {{\"x\": int, \"y\": int}}\n"
@@ -127,6 +232,7 @@ async def _ask_vision(api_key: str, prompt: str, b64_img: str, max_tokens: int =
     payload = {
         "model": VISION_MODEL,
         "messages": [
+            {"role": "system", "content": VISION_SYSTEM_PROMPT},
             {
                 "role": "user",
                 "content": [
@@ -205,14 +311,23 @@ async def _execute_action(action_data: Dict[str, Any]) -> bool:
     return True
 
 async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str, Any]:
-    """Execute a PC controller task using a screenshot, action, settle, verify loop."""
+    """Execute a PC controller task using an adaptive screenshot-action loop."""
     if not GROQ_API_KEY or GROQ_API_KEY == "your_groq_key_here":
         err_msg = "Groq API key is missing or not set."
         logger.error(err_msg)
         return {"success": False, "error": err_msg}
 
+    local_notepad_result = await _execute_notepad_content_task(task, emit_log)
+    if local_notepad_result:
+        return local_notepad_result
+
     history: List[Dict[str, Any]] = []
     no_change_streak = 0
+    deviation_streak = 0
+    budget = max_steps
+    extension_increment = 8
+    hard_ceiling = max(max_steps, 40)
+    step = 0
 
     try:
         await emit_log("agent_progress", {"agent": "pc_controller", "message": "Capturing initial screen..."})
@@ -220,7 +335,8 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
         if not b64_img:
             return {"success": False, "error": "Failed to capture screenshot"}
 
-        for step in range(1, max_steps + 1):
+        while step < budget:
+            step += 1
             await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Step {step}: analysing screen..."})
             raw = await _ask_vision(
                 GROQ_API_KEY,
@@ -237,6 +353,7 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
 
             action_type = action_data.get("action")
             reasoning = action_data.get("reasoning", "")
+            deviation = bool(action_data.get("deviation_detected"))
             logger.info(f"Groq Vision action response: {action_data}")
 
             if action_type == "done":
@@ -256,8 +373,41 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
                     "target": verify_data.get("reason", ""),
                     "reasoning": reasoning,
                     "screen_changed": False,
+                    "deviation_detected": True,
                 })
+                deviation_streak += 1
                 await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Not done yet: {verify_data.get('reason', '')}"})
+                if deviation_streak >= 4:
+                    return {
+                        "success": False,
+                        "error": "Stalled: repeated completion claims failed verification. Escalating for replan.",
+                        "steps": step,
+                        "history": history,
+                    }
+                continue
+
+            if action_type == "wait":
+                await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Step {step}: waiting for the UI to settle..."})
+                new_b64 = await wait_for_screen_stable(screenshot_to_base64)
+                screen_changed = _hash_image_b64(new_b64) != _hash_image_b64(b64_img)
+                history.append({
+                    "step": step,
+                    "action": "wait",
+                    "target": action_data.get("target", ""),
+                    "reasoning": reasoning,
+                    "screen_changed": screen_changed,
+                    "deviation_detected": deviation,
+                })
+                no_change_streak = no_change_streak + 1 if not screen_changed else 0
+                deviation_streak = deviation_streak + 1 if deviation else 0
+                b64_img = new_b64
+                if no_change_streak >= 3 or deviation_streak >= 4:
+                    return {
+                        "success": False,
+                        "error": "Stalled: no progress or repeated deviations. Escalating for replan.",
+                        "steps": step,
+                        "history": history,
+                    }
                 continue
 
             msg = f"Step {step}: {reasoning or action_type} -> {action_data.get('target', 'unknown')}"
@@ -276,19 +426,28 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
                 "target": action_data.get("target", ""),
                 "reasoning": reasoning,
                 "screen_changed": screen_changed,
+                "deviation_detected": deviation,
             })
 
-            if screen_changed:
+            if screen_changed and not deviation:
                 no_change_streak = 0
+                deviation_streak = 0
+                if step >= budget - 2 and budget < hard_ceiling:
+                    budget = min(budget + extension_increment, hard_ceiling)
+                    await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Progress detected. Extending visual step budget to {budget}."})
             else:
-                no_change_streak += 1
-                if no_change_streak >= 3:
-                    return {
-                        "success": False,
-                        "error": "No visible screen change after 3 consecutive actions. Likely stuck.",
-                        "steps": step,
-                        "history": history,
-                    }
+                if not screen_changed:
+                    no_change_streak += 1
+                if deviation:
+                    deviation_streak += 1
+
+            if no_change_streak >= 3 or deviation_streak >= 4:
+                return {
+                    "success": False,
+                    "error": "Stalled: no progress or repeated deviations. Escalating for replan.",
+                    "steps": step,
+                    "history": history,
+                }
 
             b64_img = new_b64
 
@@ -297,7 +456,7 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
             "success": verify_data.get("done", False),
             "reason": verify_data.get("reason", ""),
             "action_taken": history[-1]["action"] if history else "none",
-            "steps": max_steps,
+            "steps": step,
             "history": history,
         }
 

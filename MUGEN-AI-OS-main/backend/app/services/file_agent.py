@@ -10,6 +10,11 @@ from backend.app.core.config import settings
 
 logger = logging.getLogger("jarvis.file_agent")
 
+CONTENT_GENERATION_RE = re.compile(
+    r"\b(essay|paragraph|article|story|poem|letter|email|application|speech|report|summary|blog|content|description|note|notes)\b",
+    flags=re.IGNORECASE,
+)
+
 def _resolve_path(path: str) -> str:
     """Ensure path is resolved, treating relative paths as relative to WORKSPACE_DIR."""
     path_str = str(path)
@@ -199,6 +204,41 @@ def _run_operation(data: Dict[str, Any]) -> dict:
     if op == "parse_csv":  return parse_csv(data["path"])
     return {"success": False, "error": f"Unsupported file operation: {op}"}
 
+def _should_generate_content(content: str) -> bool:
+    if not content:
+        return False
+    if (content.startswith("\"") and content.endswith("\"")) or (content.startswith("'") and content.endswith("'")):
+        return False
+    return bool(CONTENT_GENERATION_RE.search(content))
+
+async def _generate_file_content(prompt: str) -> str:
+    from backend.app.services.llm_service import execute_groq_completion
+
+    system_prompt = (
+        "You are JARVIS's content generation model. Generate the actual text the user wants written to a file, "
+        "not instructions about writing it. Return only the final content, with no markdown fences, no preface, "
+        "and no explanation."
+    )
+    content = await execute_groq_completion(
+        model=settings.CONTENT_MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"User requested this content: {prompt}\n\nWrite the complete content now. If no length is specified, keep it concise but complete."},
+        ],
+        temperature=0.7,
+        max_tokens=1200,
+    )
+    return content.strip().strip("`").strip()
+
+async def _prepare_write_content(data: Dict[str, Any], emit_log) -> Dict[str, Any]:
+    if data.get("operation") not in {"write", "append"}:
+        return data
+    content = str(data.get("content", ""))
+    if _should_generate_content(content):
+        await emit_log("agent_progress", {"agent": "file_agent", "message": f"Generating file content with {settings.CONTENT_MODEL}..."})
+        data = {**data, "content": await _generate_file_content(content)}
+    return data
+
 def _parse_local_file_task(task: str) -> Dict[str, Any]:
     text = task.strip()
     text = re.sub(r"^(hello|hi|hey)\s*,?\s*", "", text, flags=re.IGNORECASE)
@@ -343,6 +383,7 @@ async def execute_file_task(task: str, emit_log, state=None) -> dict:
     local_op = _parse_local_file_task(task)
     if local_op:
         await emit_log("agent_progress", {"agent": "file_agent", "message": f"Executing local operation '{local_op['operation']}'"})
+        local_op = await _prepare_write_content(local_op, emit_log)
         return _run_operation(local_op)
 
     # 1. Try parsing as JSON first
@@ -354,6 +395,7 @@ async def execute_file_task(task: str, emit_log, state=None) -> dict:
         op = data.get("operation")
         if op:
             await emit_log("agent_progress", {"agent": "file_agent", "message": f"Executing operation '{op}'"})
+            data = await _prepare_write_content(data, emit_log)
             return _run_operation(data)
     except Exception:
         pass
@@ -406,6 +448,7 @@ async def execute_file_task(task: str, emit_log, state=None) -> dict:
         op = data.get("operation")
         if op:
             await emit_log("agent_progress", {"agent": "file_agent", "message": f"LLM parsed operation: '{op}'"})
+            data = await _prepare_write_content(data, emit_log)
             return _run_operation(data)
     except Exception as e:
         logger.warning(f"LLM file task parsing failed: {e}")

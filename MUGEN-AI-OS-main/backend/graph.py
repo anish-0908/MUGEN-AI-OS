@@ -1,6 +1,7 @@
 import time
 import operator
 import logging
+import json
 from typing import TypedDict, Annotated, Dict, Any, List, Optional
 from langgraph.graph import StateGraph, END, START
 from backend.config import MAX_RETRIES, WORKSPACE_DIR
@@ -213,10 +214,18 @@ async def verify_node(state: JARVISState) -> Dict[str, Any]:
             new_retry = state["retry_count"] + 1
             await emit_progress(state, f"Retrying task (Attempt {new_retry}/{MAX_RETRIES})...", "system")
             # Replan or tweak description on retry
-            replan = await replan_after_failure(state["task_plan"], task, reason)
+            failure_context = {
+                "reason": reason,
+                "result": res,
+                "history": res.get("history", []),
+                "last_action": res.get("action_taken", ""),
+                "steps": res.get("steps"),
+            }
+            replan = await replan_after_failure(state["task_plan"], task, json.dumps(failure_context, default=str))
             return {
                 "retry_count": new_retry,
-                "task_plan": replan
+                "task_plan": replan,
+                "current_task": None
             }
         else:
             await emit_progress(state, f"Max retries reached. Task failed.", "system")
@@ -279,9 +288,6 @@ def decider_after_approval(state: JARVISState) -> str:
 
 def decider_after_verify(state: JARVISState) -> str:
     """Determines whether to retry the task or proceed to routing the next task."""
-    # If retry count is non-zero, it means we chose to retry the current task
-    if state["retry_count"] > 0:
-        return state["current_task"]["agent"]
     return "route"
 
 # ─────────────────────────────────────────────

@@ -49,6 +49,8 @@ class Settings:
     ORCHESTRATOR_MODEL_FALLBACK: str = _model_env("ORCHESTRATOR_MODEL_FALLBACK", "openai/gpt-oss-120b")
     CODE_MODEL: str = _model_env("CODE_MODEL", "qwen/qwen-2.5-coder-32b")
     CODE_MODEL_FALLBACK: str = _model_env("CODE_MODEL_FALLBACK", "openai/gpt-oss-120b")
+    CONTENT_MODEL: str = _model_env("CONTENT_MODEL", "openai/gpt-oss-120b")
+    CONTENT_MODEL_FALLBACK: str = _model_env("CONTENT_MODEL_FALLBACK", "openai/gpt-oss-120b")
     FAST_MODEL: str = _model_env("FAST_MODEL", "openai/gpt-oss-20b")
     FAST_MODEL_FALLBACK: str = _model_env("FAST_MODEL_FALLBACK", "openai/gpt-oss-20b")
     VISION_MODEL: str = _model_env("VISION_MODEL", "qwen/qwen3.6-27b")

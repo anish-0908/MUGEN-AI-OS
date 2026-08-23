@@ -21,7 +21,12 @@ const state = {
   animationSpeed: 1.0,
   logs: [],
   workspacePath: "d:\\Far Away\\Mugen Cover",
-  agentModel: "gemini-flash"
+  agentModel: "gemini-flash",
+  keys: {
+    gemini: "",
+    tavily: "",
+    webhook: ""
+  }
 };
 
 // ==========================================================================
@@ -53,11 +58,9 @@ const els = {
   // Dashboard Console
   consoleOutput: document.getElementById('console-output'),
   btnClearConsole: document.getElementById('btn-clear-console'),
-  agentCommandInput: document.getElementById('agent-command-input'),
-  btnSendCommand: document.getElementById('btn-send-command'),
-  btnVoiceCommand: document.getElementById('btn-voice-command'),
-  btnApproveAction: document.getElementById('btn-approve-action'),
-  btnRejectAction: document.getElementById('btn-reject-action'),
+  consoleCmdInput: document.getElementById('console-cmd-input'),
+  btnSendCmd: document.getElementById('btn-send-cmd'),
+  btnVoiceInput: document.getElementById('btn-voice-input'),
   
   // Activity Page
   logSearch: document.getElementById('log-search'),
@@ -80,7 +83,19 @@ const els = {
   settingsTabPanels: document.querySelectorAll('.settings-tab-panel'),
   animationSpeedSlider: document.getElementById('animation-speed'),
   animationSpeedDisplay: document.querySelector('.range-value-display'),
-  defaultWorkspacePath: document.getElementById('default-workspace-path')
+  defaultWorkspacePath: document.getElementById('default-workspace-path'),
+  
+  // Connection Keys
+  apiGemini: document.getElementById('api-openai'),
+  apiTavily: document.getElementById('api-search'),
+  apiWebhook: document.getElementById('api-discord'),
+  
+  // Approval Modal
+  approvalModal: document.getElementById('approval-modal'),
+  approvalSubsystem: document.getElementById('approval-subsystem'),
+  approvalTaskText: document.getElementById('approval-task-text'),
+  btnApproveAction: document.getElementById('btn-approve-action'),
+  btnRejectAction: document.getElementById('btn-reject-action')
 };
 
 // ==========================================================================
@@ -110,10 +125,81 @@ function printConsoleLine(text, type = 'system') {
 }
 
 // ==========================================================================
+// PYQT BRIDGE BACKEND SERVICE INTEGRATION
+// ==========================================================================
+function updateBackendConnection(isConnected, endpoint = "127.0.0.1") {
+  const dot = document.querySelector('.connection-status .status-indicator-dot');
+  const text = document.querySelector('.connection-status .connection-text');
+  if (!dot || !text) return;
+
+  dot.classList.toggle('online', isConnected);
+  dot.classList.toggle('offline', !isConnected);
+  text.textContent = isConnected ? endpoint.replace(/^https?:\/\//, '') : 'backend offline';
+}
+
+function showApprovalModal(subsystem, taskText) {
+  if (!els.approvalModal) return;
+  els.approvalSubsystem.textContent = subsystem || "PC Controller";
+  els.approvalTaskText.textContent = taskText || "Action details unavailable.";
+  els.approvalModal.classList.add("active");
+}
+
+function hideApprovalModal() {
+  if (els.approvalModal) {
+    els.approvalModal.classList.remove("active");
+  }
+}
+
+function sendCommand(commandText) {
+  if (!commandText.trim()) return;
+  printConsoleLine(`OPERATOR // ${commandText}`, "system");
+  els.consoleCmdInput.value = "";
+
+  if (typeof pybridge !== 'undefined') {
+    pybridge.sendCommand(commandText);
+  } else {
+    printConsoleLine("SYSTEM // Standalone preview cannot reach the Python backend.", "warning");
+  }
+}
+
+let isRecordingVoice = false;
+function triggerVoiceInput() {
+  if (isRecordingVoice) return;
+  isRecordingVoice = true;
+  els.btnVoiceInput.classList.add("recording");
+  printConsoleLine("SYSTEM // Voice recording initialized. Speak now...", "warning");
+
+  if (typeof pybridge !== 'undefined') {
+    pybridge.transcribeVoice(5.0);
+    setTimeout(() => {
+      els.btnVoiceInput.classList.remove("recording");
+      isRecordingVoice = false;
+    }, 5200);
+  } else {
+    printConsoleLine("SYSTEM // Standalone preview cannot access backend voice capture.", "warning");
+    els.btnVoiceInput.classList.remove("recording");
+    isRecordingVoice = false;
+  }
+}
+
+function handleApproval(approved) {
+  if (typeof pybridge !== 'undefined') {
+    if (approved) {
+      pybridge.approveAction();
+    } else {
+      pybridge.rejectAction();
+    }
+    printConsoleLine(`SYSTEM // Operator response [${approved ? "APPROVED" : "REJECTED"}] sent.`, "system");
+    hideApprovalModal();
+  } else {
+    printConsoleLine("SYSTEM // Standalone preview cannot reach the approval gate.", "warning");
+  }
+}
+
+// ==========================================================================
 // RESOURCE TELEMETRY (DYNAMIC SPARK METERS)
 // ==========================================================================
 let resourceInterval = null;
-let logPollInterval = null;
 function startResourceTelemetry() {
   if (resourceInterval) {
     clearInterval(resourceInterval);
@@ -236,9 +322,9 @@ function renderLogsTable() {
   const filtered = state.logs.filter(log => {
     const matchesCategory = (activeFilter === 'all') || (log.type === activeFilter);
     const matchesSearch = 
-      log.action.toLowerCase().includes(searchQuery) ||
-      (log.details && log.details.toLowerCase().includes(searchQuery)) ||
-      log.module.toLowerCase().includes(searchQuery);
+      String(log.action || "").toLowerCase().includes(searchQuery) ||
+      String(log.details || "").toLowerCase().includes(searchQuery) ||
+      String(log.module || "").toLowerCase().includes(searchQuery);
     return matchesCategory && matchesSearch;
   });
 
@@ -285,7 +371,6 @@ function refreshLogs() {
       try {
         const fresh = JSON.parse((res || "[]").trim() || "[]");
         if (!Array.isArray(fresh)) return;
-        // Only re-render if data actually changed
         if (JSON.stringify(fresh) !== JSON.stringify(state.logs)) {
           state.logs = fresh;
           renderLogsTable();
@@ -296,19 +381,6 @@ function refreshLogs() {
     });
   } else {
     renderLogsTable();
-  }
-}
-
-function startLogPolling() {
-  if (logPollInterval) clearInterval(logPollInterval);
-  refreshLogs(); // immediate fetch
-  logPollInterval = setInterval(refreshLogs, 5000);
-}
-
-function stopLogPolling() {
-  if (logPollInterval) {
-    clearInterval(logPollInterval);
-    logPollInterval = null;
   }
 }
 
@@ -325,6 +397,7 @@ function loadConfigFromDisk() {
         state.animationSpeed = saved.animationSpeed || state.animationSpeed;
         state.workspacePath = saved.workspacePath || state.workspacePath;
         state.agentModel = saved.agentModel || state.agentModel;
+        state.keys = saved.keys || state.keys;
         
         // Sync UI widgets without writing config changes back
         updateAgentName(state.agentName, false);
@@ -333,6 +406,11 @@ function loadConfigFromDisk() {
         
         els.defaultWorkspacePath.value = state.workspacePath;
         els.agentModelSelect.value = state.agentModel;
+        
+        // Populate Keys Inputs
+        if (els.apiGemini) els.apiGemini.value = state.keys.gemini || "";
+        if (els.apiTavily) els.apiTavily.value = state.keys.tavily || "";
+        if (els.apiWebhook) els.apiWebhook.value = state.keys.webhook || "";
         
         // Sync skills checkboxes
         els.skillToggles.forEach(toggle => {
@@ -378,34 +456,16 @@ function saveConfigToDisk() {
       avatarStyle: state.avatarStyle,
       skills: state.skills,
       animationSpeed: state.animationSpeed,
-      workspacePath: els.defaultWorkspacePath.value,
-      agentModel: els.agentModelSelect.value
+      workspacePath: els.defaultWorkspacePath.value.trim(),
+      agentModel: els.agentModelSelect.value,
+      keys: {
+        gemini: els.apiGemini ? els.apiGemini.value.trim() : "",
+        tavily: els.apiTavily ? els.apiTavily.value.trim() : "",
+        webhook: els.apiWebhook ? els.apiWebhook.value.trim() : ""
+      }
     };
     pybridge.saveConfig(JSON.stringify(configData));
   }
-}
-
-function updateBackendConnection(isConnected, endpoint = "127.0.0.1") {
-  const dot = document.querySelector('.connection-status .status-indicator-dot');
-  const text = document.querySelector('.connection-status .connection-text');
-  if (!dot || !text) return;
-
-  dot.classList.toggle('online', isConnected);
-  dot.classList.toggle('offline', !isConnected);
-  text.textContent = isConnected ? endpoint.replace(/^https?:\/\//, '') : 'backend offline';
-}
-
-function sendAgentCommand() {
-  const command = (els.agentCommandInput?.value || '').trim();
-  if (!command) return;
-
-  if (typeof pybridge !== 'undefined') {
-    pybridge.sendCommand(command);
-  } else {
-    printConsoleLine(`[COMMAND] ${command}`, "prompt");
-    printConsoleLine("[SYSTEM] Standalone preview cannot reach the Python backend.", "warning");
-  }
-  els.agentCommandInput.value = '';
 }
 
 // ==========================================================================
@@ -499,6 +559,10 @@ function initBridgeConnection() {
     if (text.toLowerCase().includes('warning') || text.toLowerCase().includes('shift')) classType = 'warning';
     
     printConsoleLine(text, classType);
+    if (text.toLowerCase().includes("approval required")) {
+      const parts = text.split(" // ");
+      showApprovalModal("Approval", parts[1] || text);
+    }
     refreshLogs();
   });
 
@@ -519,8 +583,6 @@ function initBridgeConnection() {
   
   loadConfigFromDisk();
   refreshLogs();
-
-  // Auto-poll logs every 5s regardless of active page so console stays live
   setInterval(refreshLogs, 5000);
 }
 
@@ -571,9 +633,7 @@ function initNavigation() {
       }
 
       if (pageId === 'activity') {
-        startLogPolling();
-      } else {
-        stopLogPolling();
+        refreshLogs();
       }
     });
   });
@@ -596,33 +656,6 @@ function initNavigation() {
 
 function initEventHandlers() {
   els.btnLaunchAgent.addEventListener('click', triggerAgentLaunchToggle);
-
-  els.btnSendCommand.addEventListener('click', sendAgentCommand);
-  els.agentCommandInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      sendAgentCommand();
-    }
-  });
-
-  els.btnVoiceCommand.addEventListener('click', () => {
-    if (typeof pybridge !== 'undefined') {
-      pybridge.transcribeVoice(5.0);
-    } else {
-      printConsoleLine("[VOICE] Standalone preview cannot access backend voice capture.", "warning");
-    }
-  });
-
-  els.btnApproveAction.addEventListener('click', () => {
-    if (typeof pybridge !== 'undefined') {
-      pybridge.approveAction();
-    }
-  });
-
-  els.btnRejectAction.addEventListener('click', () => {
-    if (typeof pybridge !== 'undefined') {
-      pybridge.rejectAction();
-    }
-  });
   
   els.btnClearConsole.addEventListener('click', () => {
     els.consoleOutput.innerHTML = '';
@@ -632,6 +665,24 @@ function initEventHandlers() {
       printConsoleLine("MUGEN-01 // OFFLINE > Diagnostics console cleared.", "system");
     }
   });
+
+  // Console send command action
+  els.btnSendCmd.addEventListener('click', () => {
+    sendCommand(els.consoleCmdInput.value);
+  });
+
+  els.consoleCmdInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      sendCommand(els.consoleCmdInput.value);
+    }
+  });
+
+  // Voice command action
+  els.btnVoiceInput.addEventListener('click', triggerVoiceInput);
+
+  // Approval Modal Actions
+  els.btnApproveAction.addEventListener('click', () => handleApproval(true));
+  els.btnRejectAction.addEventListener('click', () => handleApproval(false));
 
   els.logSearch.addEventListener('input', renderLogsTable);
   els.filterTabs.forEach(tab => {
@@ -711,6 +762,13 @@ function initEventHandlers() {
     applyAnimationSpeed(parseFloat(e.target.value));
   });
 
+  // Keys configuration inputs
+  [els.apiGemini, els.apiTavily, els.apiWebhook].filter(Boolean).forEach(input => {
+    input.addEventListener('change', () => {
+      saveConfigToDisk();
+    });
+  });
+
   els.defaultWorkspacePath.addEventListener('change', (e) => {
     state.workspacePath = e.target.value.trim();
     if (typeof pybridge !== 'undefined') {
@@ -743,6 +801,7 @@ function init() {
   } else {
     console.warn("QWebChannel connection not found. Standalone web preview enabled.");
     loadConfigFromDisk();
+    updateBackendConnection(false);
   }
 }
 

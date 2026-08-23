@@ -13,6 +13,11 @@ def _normalize_url(url: str) -> str:
     if not url:
         return ""
     cleaned = url.strip().replace("\\", "")
+    cleaned = cleaned.strip("`\"'<>[](){}")
+    cleaned = cleaned.rstrip("`.,;:!?)']")
+    cleaned = unquote(cleaned)
+    cleaned = cleaned.strip("`\"'<>[](){}")
+    cleaned = cleaned.rstrip("`.,;:!?)']")
     if cleaned.startswith("//"):
         cleaned = f"https:{cleaned}"
     elif cleaned.startswith("/"):
@@ -22,7 +27,7 @@ def _normalize_url(url: str) -> str:
     if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
         target = parse_qs(parsed.query).get("uddg", [""])[0]
         if target:
-            return unquote(target)
+            return _normalize_url(unquote(target))
     return cleaned
 
 def _known_official_download(task: str) -> Dict[str, Any]:
@@ -125,6 +130,23 @@ def fetch_page(url: str, max_chars: int = 2000) -> str:
         logger.error(f"Failed to fetch page {url}: {e}")
         return ""
 
+def _fallback_research_summary(task: str, search_results: List[Dict[str, str]], sources: List[str]) -> str:
+    lines = [f"Research fallback for: {task}", "", "Candidate official sources:"]
+    for item in search_results[:5]:
+        title = item.get("title", "Untitled")
+        url = item.get("url", "")
+        snippet = item.get("snippet", "")
+        if not url:
+            continue
+        lines.append(f"- {title}: {url}")
+        if snippet:
+            lines.append(f"  {snippet}")
+    if sources:
+        lines.append("")
+        lines.append("Fetched sources:")
+        lines.extend(f"- {url}" for url in sources)
+    return "\n".join(lines)
+
 async def execute_research_task(task: str, emit_log, state=None) -> Dict[str, Any]:
     """Search the web, fetch pages, and synthesize results into a markdown report."""
     try:
@@ -162,20 +184,25 @@ async def execute_research_task(task: str, emit_log, state=None) -> Dict[str, An
         system_prompt = f"You are JARVIS, an expert research analyst. Synthesize the provided search results and page contents into a structured markdown report on: {task}. Do not add introductory conversational text, just return the report."
         user_prompt = f"Topic: {task}\n\nSearch Results Context:\n{combined_context}\n\nStructured Markdown Report:"
 
-        summary = (await execute_groq_completion(
-            model=settings.ORCHESTRATOR_MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.3,
-            max_tokens=1800,
-        )).strip()
-        await emit_log("agent_progress", {"agent": "research_agent", "message": "Research report generated."})
+        try:
+            summary = (await execute_groq_completion(
+                model=settings.ORCHESTRATOR_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.3,
+                max_tokens=1800,
+            )).strip()
+            await emit_log("agent_progress", {"agent": "research_agent", "message": "Research report generated."})
+        except Exception as e:
+            logger.error(f"Research synthesis failed: {e}")
+            summary = _fallback_research_summary(task, search_results, sources)
+            await emit_log("agent_progress", {"agent": "research_agent", "message": "Research synthesis model unavailable; using raw search results."})
         return {
             "success": True,
             "summary": summary,
-            "sources": sources
+            "sources": sources or [item.get("url", "") for item in search_results if item.get("url")]
         }
 
     except Exception as e:

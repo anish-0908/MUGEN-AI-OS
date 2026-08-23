@@ -40,6 +40,12 @@ async def verify_action(action_description: str, stdout: str = "", stderr: str =
         "non-json verification output",
         "vision model returned an empty",
         "vision model returned non-json",
+        "model provider network failure",
+        "getaddrinfo failed",
+        "could not reach api.groq.com",
+        "connection refused",
+        "connect timeout",
+        "all connection attempts failed",
     ]
     combined_output = f"{stdout}\n{stderr}".lower()
     if any(marker in combined_output for marker in non_retryable_markers):
@@ -79,19 +85,22 @@ async def verify_action(action_description: str, stdout: str = "", stderr: str =
             messages=messages,
             temperature=0.1,
             max_tokens=500,
+            response_format={"type": "json_object"},
         )
         cleaned = _clean_json(content)
         logger.info(f"Verifier action evaluation: {cleaned}")
         return json.loads(cleaned)
     except Exception as e:
         logger.error(f"verify_action failed: {e}")
+        err_msg = str(e).lower()
+        network_failure = any(marker in err_msg for marker in non_retryable_markers)
         # Default fallback
         success = not bool(stderr)
         return {
             "success": success,
             "confidence": 0.5,
             "reason": f"Fallback verification due to error: {e}",
-            "retry_needed": not success and not any(marker in combined_output for marker in non_retryable_markers)
+            "retry_needed": not success and not network_failure and not any(marker in combined_output for marker in non_retryable_markers)
         }
 
 async def verify_file_exists(path: str) -> Dict[str, Any]:
@@ -132,6 +141,7 @@ async def verify_command_output(command: str, output: str) -> Dict[str, Any]:
             ],
             temperature=0.1,
             max_tokens=500,
+            response_format={"type": "json_object"},
         )
         cleaned = _clean_json(content)
         logger.info(f"Verifier command evaluation: {cleaned}")
