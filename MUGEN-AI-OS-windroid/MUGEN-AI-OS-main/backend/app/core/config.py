@@ -55,6 +55,12 @@ class Settings:
     FAST_MODEL_FALLBACK: str = _model_env("FAST_MODEL_FALLBACK", "openai/gpt-oss-20b")
     VISION_MODEL: str = _model_env("VISION_MODEL", "qwen/qwen3.6-27b")
     VISION_MODEL_FALLBACK: str = _model_env("VISION_MODEL_FALLBACK", "qwen/qwen3.6-27b")
+    # These can point to separate fine-tuned/stronger vision-capable models. They
+    # default to VISION_MODEL, so a single-model setup continues to work.
+    BROWSER_GUI_MODEL: str = _model_env("BROWSER_GUI_MODEL", VISION_MODEL)
+    INSTALLER_GUI_MODEL: str = _model_env("INSTALLER_GUI_MODEL", VISION_MODEL)
+    PACKET_TRACER_GUI_MODEL: str = _model_env("PACKET_TRACER_GUI_MODEL", VISION_MODEL)
+    GUI_RECOVERY_MODEL: str = _model_env("GUI_RECOVERY_MODEL", VISION_MODEL)
     OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 
     MAX_RETRIES: int = int(os.getenv("MAX_RETRIES", "3"))

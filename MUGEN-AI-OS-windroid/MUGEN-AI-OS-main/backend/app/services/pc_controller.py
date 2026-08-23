@@ -264,13 +264,18 @@ Every screenshot is a fresh checkpoint. Before acting, decide:
 2. Does it match what should have happened after the previous action?
 3. If it does not match, what recovery action moves closer to the goal?
 
+Completion discipline:
+- Never claim done because an app, browser, download page, installer, or Packet Tracer window merely opened. Continue until the user-requested end state is visibly present.
+- Never invent a button, menu item, download result, wiring connection, or successful simulation. Act only on controls and text visible in this screenshot.
+- An unexpected screen is evidence to reason from, not a reason to stop. Describe it briefly, set deviation_detected=true, and take one safe recovery action.
+
 Handle normal GUI deviations inside the loop:
 - Wrong browser page, redirect, search results, ads, or cookie banner: dismiss the blocker or use the address bar with the exact URL instead of repeating the same bad click.
 - Unexpected installer or wizard page: read it and continue with standard safe defaults such as Next, Accept, Install, or Finish. If the prompt asks for credentials, payment, destructive changes, or unclear risk, prefer the safe/default option and explain the concern in reasoning.
 - Loading, blank, spinner, partial render, or delayed dialog: choose wait.
-- Missed click or no visible change: do not repeat the identical target. Re-examine the screenshot and pick a more specific target or a different method such as a hotkey or direct URL.
+- Missed click or no visible change: do not repeat the identical target. Re-examine the screenshot and pick a more specific target or a different method such as a hotkey or direct URL. If two approaches fail, reset context safely with Esc, Alt+Tab, Ctrl+L, or Start search as appropriate, then continue.
 
-Use recent history. If history says NO VISIBLE CHANGE, that exact action has already failed once and should not be chosen again.
+Use recent history. If history says NO VISIBLE CHANGE, that exact action has already failed once and should not be chosen again. A recovery attempt must use a genuinely different target, input method, or application state.
 
 Prefer deterministic shortcuts when visible and safe: direct URLs, address bar, keyboard shortcuts, Start menu search, and default installer flows are better than exploratory clicking.
 
@@ -286,10 +291,32 @@ Respond only with JSON:
 
 Use action done only when the goal state is clearly visible on the current screen."""
 
-async def _ask_vision(prompt: str, b64_img: str, max_tokens: int = 300) -> str:
+SPECIALIST_PROMPTS = {
+    "browser": """Browser specialist mode. Work from the current Chrome screen, not assumptions. For a requested site, prefer Ctrl+L and the official URL when the current page is irrelevant. Dismiss cookie/notification prompts only if they block the requested page. For downloads, wait until the browser shows the download started or completed; then use the download shelf/page to open it. Do not stop at search results when an official download page is required.""",
+    "installer": """Windows installer specialist mode. Identify the installer window and its current page. Advance one page at a time using normal safe defaults (Next, I accept, Install, Finish). Do not choose optional bundled software, telemetry changes, destructive uninstall/repair options, sign-in, payment, or elevated choices unless the user explicitly asked. If a UAC or security dialog appears, treat it as a checkpoint and keep analysing the visible result.""",
+    "packet_tracer": """Cisco Packet Tracer specialist mode. In Logical workspace, add end devices by selecting End Devices, choosing PC, and placing each PC separately. Add a switch when PCs need a network, use the Connections tool with Copper Straight-Through, then click each endpoint and switch port. Verify the topology visually before simulation. For a packet animation, use Add Simple PDU (envelope), click a source PC then a destination PC, open Simulation mode, and press Auto Capture/Play. Do not claim success until at least three PCs and their links are visibly present, and the simulation event/animation is visibly running or has completed.""",
+    "tinkercad": """Tinkercad Circuits specialist mode. Make sure you are in Circuits (not 3D Designs), create a new Circuit, and add an Arduino Uno plus the requested normal circuit components. Wire only visible pins/terminals and use the component inspector for values. Do not claim completion until the canvas visibly contains the Arduino and the requested connected components; start simulation only when requested.""",
+    "recovery": """Recovery supervisor mode. The last attempt did not move the screen forward. First identify the focused app and the blocking state from visible evidence. Then choose exactly one alternative: wait for a real load, dismiss a blocker, use a keyboard navigation route, use an exact address-bar URL, reopen the intended app, or return to its known start screen. Do not repeat the previous action or declare failure/done merely because the screen is unfamiliar.""",
+}
+
+def _specialist_for_task(task: str, recovery: bool = False) -> tuple[str, str]:
+    lower = task.lower()
+    if recovery:
+        return "recovery", settings.GUI_RECOVERY_MODEL
+    if "packet tracer" in lower or "cisco" in lower:
+        return "packet_tracer", settings.PACKET_TRACER_GUI_MODEL
+    if "tinkercad" in lower or "arduino" in lower:
+        return "tinkercad", settings.BROWSER_GUI_MODEL
+    if any(word in lower for word in ("install", "installer", "setup", "download and install")):
+        return "installer", settings.INSTALLER_GUI_MODEL
+    if any(word in lower for word in ("chrome", "browser", "website", "web page", "download")):
+        return "browser", settings.BROWSER_GUI_MODEL
+    return "", settings.VISION_MODEL
+
+async def _ask_vision(prompt: str, b64_img: str, max_tokens: int = 300, specialist: str = "", model: str = "") -> str:
     """Send a screenshot + prompt to the vision model and return raw text."""
     messages = [
-        {"role": "system", "content": VISION_SYSTEM_PROMPT},
+        {"role": "system", "content": VISION_SYSTEM_PROMPT + ("\n\n" + SPECIALIST_PROMPTS.get(specialist, "") if specialist else "")},
         {
             "role": "user",
             "content": [
@@ -299,7 +326,7 @@ async def _ask_vision(prompt: str, b64_img: str, max_tokens: int = 300) -> str:
         }
     ]
     return await execute_groq_completion(
-        model=settings.VISION_MODEL,
+        model=model or settings.VISION_MODEL,
         messages=messages,
         temperature=0.2,
         max_tokens=max_tokens,
@@ -658,9 +685,12 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
     history: List[Dict[str, Any]] = []
     no_change_streak = 0
     deviation_streak = 0
+    recovery_attempts = 0
     initial_budget = max_steps
     extension_increment = 8
-    hard_ceiling = max(max_steps, 40)
+    # Download/install and Packet Tracer workflows usually need more than twenty
+    # atomic visual actions, especially when a screen must be recovered.
+    hard_ceiling = max(max_steps, 80)
     budget = initial_budget
     step = 0
     try:
@@ -672,10 +702,14 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
         while step < budget:
             step += 1
             await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Step {step}: analysing screen..."})
+            use_recovery = no_change_streak >= 2 or deviation_streak >= 3
+            specialist, specialist_model = _specialist_for_task(task, recovery=use_recovery)
             raw = await _ask_vision(
                 ACTION_PROMPT_TEMPLATE.format(task=task, history=_format_history(history)),
                 b64,
                 max_tokens=350,
+                specialist=specialist,
+                model=specialist_model,
             )
             if not raw or not raw.strip():
                 return {"success": False, "error": "Vision model returned an empty action response.", "steps": step, "history": history}
@@ -710,7 +744,7 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
                 })
                 deviation_streak += 1
                 await emit_log("agent_progress", {"agent": "pc_controller", "message": f"Not done yet: {verify_data.get('reason', '')}"})
-                if deviation_streak >= 4:
+                if deviation_streak >= 6:
                     return {
                         "success": False,
                         "error": "Stalled: repeated completion claims failed verification. Escalating for replan.",
@@ -735,13 +769,13 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
                 deviation_streak = deviation_streak + 1 if deviation else 0
                 b64 = next_b64
                 if no_change_streak >= 3 or deviation_streak >= 4:
-                    await emit_log("agent_progress", {"agent": "pc_controller", "message": "UI appears stalled. Escalating for replan."})
-                    return {
-                        "success": False,
-                        "error": "Stalled: no progress or repeated deviations. Escalating for replan.",
-                        "steps": step,
-                        "history": history,
-                    }
+                    recovery_attempts += 1
+                    if recovery_attempts <= 3:
+                        await emit_log("agent_progress", {"agent": "pc_controller", "message": "Unexpected UI state detected. Switching to recovery strategy."})
+                        no_change_streak = 0
+                        deviation_streak = 0
+                    else:
+                        return {"success": False, "error": "Stalled after three distinct recovery attempts.", "steps": step, "history": history}
                 continue
 
             msg = f"Step {step}: {reasoning or action_type} -> {action_data.get('target', '')}"
@@ -780,13 +814,13 @@ async def execute_pc_task(task: str, emit_log, max_steps: int = 20) -> Dict[str,
                     deviation_streak += 1
 
             if no_change_streak >= 3 or deviation_streak >= 4:
-                await emit_log("agent_progress", {"agent": "pc_controller", "message": "No reliable progress. Escalating for replan."})
-                return {
-                    "success": False,
-                    "error": "Stalled: no progress or repeated deviations. Escalating for replan.",
-                    "steps": step,
-                    "history": history,
-                }
+                recovery_attempts += 1
+                if recovery_attempts <= 3:
+                    await emit_log("agent_progress", {"agent": "pc_controller", "message": "No reliable progress. Switching to a different recovery strategy."})
+                    no_change_streak = 0
+                    deviation_streak = 0
+                else:
+                    return {"success": False, "error": "Stalled after three distinct recovery attempts.", "steps": step, "history": history}
 
             b64 = next_b64
 

@@ -19,6 +19,7 @@ ORCHESTRATOR_SYSTEM = (
     "- code_agent: coding projects, debugging code, or generating program logic beyond simple file writes. Use it for apps/scripts such as a Python Tkinter calculator.\n"
     "- research_agent: web research, factual lookup, official download/source discovery, and summarization tasks.\n"
     "For GUI-heavy commands, split pc_controller tasks only at independently verifiable checkpoints: app open, official page reached, installer downloaded, installer completed. Varying step count inside a pc_controller task is expected and is not by itself a failure.\n"
+    "Specialized GUI routing: browser/Tinkercad web flows, Windows installers, and Cisco Packet Tracer topology/simulation tasks all use pc_controller, which automatically selects a specialist visual policy. Preserve the concrete goal in the task text (for example: 'at least three PCs connected through a switch and a visible Simple PDU simulation') so the visual specialist can verify it.\n"
     "Do not add pre-flight permission checks before direct file operations. If the user asks to create/write one file or folder, return exactly one file_agent task.\n"
     "Downloads and installers are high risk when they execute software or modify system state. Prefer official sources.\n"
     "Use dependencies only when a later task truly needs an earlier result."
